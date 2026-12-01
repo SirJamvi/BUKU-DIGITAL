@@ -12,6 +12,7 @@ use App\Models\Branch;
 use App\Models\BranchMonthlyClosing;
 use App\Support\BranchCache;
 use App\Support\BranchContext;
+use App\Support\CashFlowPresentation;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -415,17 +416,18 @@ class FinancialService
     }
 
     /**
-     * Versi khusus untuk export PDF — ambil SEMUA data arus kas tanpa pagination.
-     * [FIXED]: Sinkronisasi 100% rumus Laba Kotor, Beban Operasional, Saldo Uang Es & Rekonsiliasi dengan laporan utama.
+     * Versi khusus untuk export PDF & Excel — ringkasan agregasi SQL cepat (aman ribuan baris di DomPDF)
+     * plus opsi `$includeAllCashFlows = true` untuk sheet lengkap Excel.
      */
-    public function getFinancialReportForExport(array $filters): array
+    public function getFinancialReportForExport(array $filters, bool $includeAllCashFlows = false): array
     {
-        $businessId = Auth::user()->business_id;
+        $user = Auth::user();
+        $businessId = $user->business_id;
 
         $transactionsQuery = Transaction::where('type', 'sale')
             ->where('business_id', $businessId)
             ->where('status', 'completed')
-            ->with(['details.product', 'customer', 'createdBy']);
+            ->with(['details.product']);
 
         $this->applyDateFilters($transactionsQuery, $filters, 'transaction_date');
         $transactions = $transactionsQuery->get();
@@ -457,25 +459,179 @@ class FinancialService
             $netProfit
         );
 
-        $cashFlowQuery = CashFlow::where('business_id', $businessId)->with('category');
-        $this->applyDateFilters($cashFlowQuery, $filters, 'date');
-        $cashFlows = $cashFlowQuery->orderByDesc('date')->orderByDesc('id')->get();
+        // Metadata laporan
+        $businessName = $user?->business?->name ?? 'Buku Digital';
+        $branchContext = app(BranchContext::class);
+        if ($branchContext->isBranch() && $branchContext->getBranchId()) {
+            $branchId = (int) $branchContext->getBranchId();
+            $branchLabel = Branch::withoutGlobalScopes()->find($branchId)?->name ?? ('Cabang #' . $branchId);
+        } else {
+            $branchLabel = 'Semua Cabang (Konsolidasi)';
+        }
+
+        // Hitung total baris arus kas periode ini
+        $countQuery = CashFlow::where('business_id', $businessId);
+        $this->applyDateFilters($countQuery, $filters, 'date');
+        $cashFlowsCount = (int) $countQuery->count();
+
+        // 1. Rekapitulasi per Kategori & Jenis Arus (agregasi SQL — ringan & cepat)
+        $categoriesMap = ExpenseCategory::withoutGlobalScopes()
+            ->where('business_id', $businessId)
+            ->get(['id', 'name', 'category_type', 'is_cogs'])
+            ->keyBy('id');
+
+        $catAggQuery = CashFlow::where('business_id', $businessId)
+            ->whereIn('type', ['income', 'expense'])
+            ->selectRaw('type, flow_type, category_id, COUNT(*) as tx_count, SUM(amount) as total_amount')
+            ->groupBy('type', 'flow_type', 'category_id');
+        $this->applyDateFilters($catAggQuery, $filters, 'date');
+
+        $categorySummary = $catAggQuery->get()
+            ->map(function ($row) use ($categoriesMap) {
+                $cat = $row->category_id ? $categoriesMap->get((int) $row->category_id) : null;
+                $flowType = $row->flow_type ?: ($row->type === 'income' ? 'sale_direct' : 'expense');
+
+                return [
+                    'type'          => $row->type,
+                    'flow_type'     => $flowType,
+                    'flow_label'    => CashFlowPresentation::flowTypeLabel([
+                        'flow_type'     => $row->flow_type,
+                        'category_type' => $cat?->category_type,
+                    ]),
+                    'category_id'   => $row->category_id ? (int) $row->category_id : null,
+                    'category_name' => $cat?->name ?? 'Tanpa Kategori',
+                    'category_type' => $cat?->category_type ?? '-',
+                    'is_cogs'       => (bool) ($cat?->is_cogs ?? false),
+                    'count'         => (int) $row->tx_count,
+                    'total'         => round((float) $row->total_amount, 2),
+                ];
+            })
+            ->sort(function (array $a, array $b) {
+                if ($a['type'] !== $b['type']) {
+                    return $a['type'] === 'income' ? -1 : 1;
+                }
+                return $b['total'] <=> $a['total'];
+            })
+            ->values()
+            ->all();
+
+        // 2. Rekapitulasi Arus Kas Harian (otomatis dipadatkan ke Bulanan jika > 62 hari)
+        $dailyAggQuery = CashFlow::where('business_id', $businessId)
+            ->whereIn('type', ['income', 'expense'])
+            ->selectRaw("
+                DATE(date) as flow_date,
+                COUNT(*) as tx_count,
+                SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) as total_income,
+                SUM(CASE WHEN type = 'expense' AND (flow_type IS NULL OR flow_type != 'cash_handover') THEN amount ELSE 0 END) as total_real_expense,
+                SUM(CASE WHEN type = 'expense' AND flow_type = 'cash_handover' THEN amount ELSE 0 END) as total_handover
+            ")
+            ->groupBy(DB::raw('DATE(date)'))
+            ->orderBy('flow_date');
+        $this->applyDateFilters($dailyAggQuery, $filters, 'date');
+        $dailyRows = $dailyAggQuery->get();
+
+        $dailyGroupedBy = 'day';
+        if ($dailyRows->count() > 62) {
+            $dailyGroupedBy = 'month';
+            $monthlyBuckets = [];
+            foreach ($dailyRows as $row) {
+                $monthKey = substr((string) $row->flow_date, 0, 7);
+                if (!isset($monthlyBuckets[$monthKey])) {
+                    $monthlyBuckets[$monthKey] = [
+                        'period_key'   => $monthKey,
+                        'label'        => Carbon::createFromFormat('Y-m', $monthKey)->isoFormat('MMMM YYYY'),
+                        'count'        => 0,
+                        'income'       => 0.0,
+                        'real_expense' => 0.0,
+                        'handover'     => 0.0,
+                        'net'          => 0.0,
+                    ];
+                }
+                $monthlyBuckets[$monthKey]['count'] += (int) $row->tx_count;
+                $monthlyBuckets[$monthKey]['income'] += (float) $row->total_income;
+                $monthlyBuckets[$monthKey]['real_expense'] += (float) $row->total_real_expense;
+                $monthlyBuckets[$monthKey]['handover'] += (float) $row->total_handover;
+            }
+            foreach ($monthlyBuckets as &$bucket) {
+                $bucket['income'] = round($bucket['income'], 2);
+                $bucket['real_expense'] = round($bucket['real_expense'], 2);
+                $bucket['handover'] = round($bucket['handover'], 2);
+                $bucket['net'] = round($bucket['income'] - $bucket['real_expense'], 2);
+            }
+            unset($bucket);
+            $dailySummary = array_values($monthlyBuckets);
+        } else {
+            $dailySummary = $dailyRows->map(function ($row) {
+                $inc = round((float) $row->total_income, 2);
+                $exp = round((float) $row->total_real_expense, 2);
+                return [
+                    'period_key'   => (string) $row->flow_date,
+                    'label'        => Carbon::parse($row->flow_date)->isoFormat('D MMM YYYY'),
+                    'count'        => (int) $row->tx_count,
+                    'income'       => $inc,
+                    'real_expense' => $exp,
+                    'handover'     => round((float) $row->total_handover, 2),
+                    'net'          => round($inc - $exp, 2),
+                ];
+            })->values()->all();
+        }
+
+        // 3. Rincian Mutasi Non-Penjualan (maks 200 baris di PDF agar render DomPDF tetap instan)
+        $nonSaleFlowsLimit = 200;
+        $nonSaleBaseQuery = CashFlow::where('business_id', $businessId)
+            ->whereIn('type', ['income', 'expense'])
+            ->where(function ($q) {
+                $q->whereNull('flow_type')
+                  ->orWhereNotIn('flow_type', ['sale_direct', 'debt_settlement']);
+            });
+        $this->applyDateFilters($nonSaleBaseQuery, $filters, 'date');
+
+        $nonSaleFlowsTotalCount = (int) (clone $nonSaleBaseQuery)->count();
+        $nonSaleFlows = $nonSaleBaseQuery
+            ->with(['category:id,name,category_type,is_cogs'])
+            ->orderByDesc('date')
+            ->orderByDesc('id')
+            ->limit($nonSaleFlowsLimit)
+            ->get();
+
+        // 4. Data lengkap seluruh mutasi hanya dimuat jika dibutuhkan (Ekspor Excel)
+        $cashFlows = collect();
+        if ($includeAllCashFlows) {
+            $cashFlowQuery = CashFlow::where('business_id', $businessId)
+                ->with([
+                    'category:id,name,category_type,is_cogs',
+                    'createdBy:id,name',
+                ]);
+            $this->applyDateFilters($cashFlowQuery, $filters, 'date');
+            $cashFlows = $cashFlowQuery->orderByDesc('date')->orderByDesc('id')->get();
+        }
 
         return [
-            'transactions'         => $transactions,
-            'cash_flows'           => $cashFlows,
-            'total_income'         => $totalIncome,
-            'total_cogs'           => $totalCogs,
-            'total_expense'        => $totalExpense,
-            'total_gross_profit'   => $totalGrossProfit,
-            'net_profit'           => $netProfit,
-            'owner_expenses_total' => $ownerExpensesTotal,
-            'holding_net_profit'   => $holdingNetProfit,
-            'balances'             => $cashAnalysis['balances'],
-            'reconciliation'       => $cashAnalysis['reconciliation'],
-            'filters'              => $filters,
-            'missing_cogs_count'   => $cogsResult['missing_cogs_count'],
-            'missing_cogs_revenue' => $cogsResult['missing_cogs_revenue'],
+            'business_name'               => $businessName,
+            'branch_label'                => $branchLabel,
+            'generated_at'                => now(),
+            'generated_by'                => $user?->name ?? 'Admin',
+            'transactions'                => $transactions,
+            'cash_flows'                  => $cashFlows,
+            'cash_flows_count'            => $cashFlowsCount,
+            'category_summary'            => $categorySummary,
+            'daily_summary'               => $dailySummary,
+            'daily_summary_grouped_by'    => $dailyGroupedBy,
+            'non_sale_flows'              => $nonSaleFlows,
+            'non_sale_flows_total_count'  => $nonSaleFlowsTotalCount,
+            'non_sale_flows_limit'        => $nonSaleFlowsLimit,
+            'total_income'                => $totalIncome,
+            'total_cogs'                  => $totalCogs,
+            'total_expense'               => $totalExpense,
+            'total_gross_profit'          => $totalGrossProfit,
+            'net_profit'                  => $netProfit,
+            'owner_expenses_total'        => $ownerExpensesTotal,
+            'holding_net_profit'          => $holdingNetProfit,
+            'balances'                    => $cashAnalysis['balances'],
+            'reconciliation'              => $cashAnalysis['reconciliation'],
+            'filters'                     => $filters,
+            'missing_cogs_count'          => $cogsResult['missing_cogs_count'],
+            'missing_cogs_revenue'        => $cogsResult['missing_cogs_revenue'],
         ];
     }
 

@@ -126,6 +126,7 @@ Route::prefix('reports')->name('reports.')->group(function () {
     Route::get('/financial', [ReportController::class, 'financial'])->name('financial');
     Route::get('/inventory', [ReportController::class, 'inventory'])->name('inventory');
     Route::get('/financial/export/pdf', [ReportController::class, 'exportFinancialPdf'])->name('financial.export.pdf');
+    Route::get('/financial/export/excel', [ReportController::class, 'exportFinancialExcel'])->name('financial.export.excel');
 });
 
 // Settings

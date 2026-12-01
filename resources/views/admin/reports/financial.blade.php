@@ -46,10 +46,16 @@
     @endslot
 
     @slot('headerActions')
-    <a href="{{ route('admin.reports.financial.export.pdf', request()->query()) }}"
-        class="btn btn-secondary btn-sm">
-        <i class="fas fa-print me-2"></i>Ekspor PDF
-    </a>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{{ route('admin.reports.financial.export.pdf', request()->query()) }}"
+            class="btn btn-danger btn-sm">
+            <i class="fas fa-file-pdf me-1"></i>Ekspor PDF
+        </a>
+        <a href="{{ route('admin.reports.financial.export.excel', request()->query()) }}"
+            class="btn btn-success btn-sm">
+            <i class="fas fa-file-excel me-1"></i>Ekspor Excel
+        </a>
+    </div>
     @endslot
 
     @if(!empty($reportData['missing_cogs_count']) && $reportData['missing_cogs_count'] > 0)

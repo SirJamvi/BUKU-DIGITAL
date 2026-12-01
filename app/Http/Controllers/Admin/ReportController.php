@@ -2,12 +2,15 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Exports\FinancialReportExport;
 use App\Http\Controllers\Controller;
 use App\Services\Admin\ReportService;
 use App\Services\Admin\FinancialService;
+use Barryvdh\DomPDF\Facade\Pdf;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
-use Barryvdh\DomPDF\Facade\Pdf;
+use Maatwebsite\Excel\Facades\Excel;
 
 class ReportController extends Controller
 {
@@ -44,16 +47,51 @@ class ReportController extends Controller
     }
 
     /**
-     * Menangani ekspor Laporan Keuangan ke PDF.
+     * Menangani ekspor Laporan Keuangan ke PDF (ringkasan eksekutif & mutasi non-penjualan).
      */
     public function exportFinancialPdf(Request $request)
     {
-        // Pakai versi full data (tanpa pagination) khusus untuk PDF
-        $reportData = $this->financialService->getFinancialReportForExport($request->all());
+        @set_time_limit(120);
 
-        $pdf = Pdf::loadView('admin.reports.financial_pdf', compact('reportData'));
+        $reportData = $this->financialService->getFinancialReportForExport($request->all(), false);
 
-        $fileName = 'laporan-keuangan-' . now()->format('d-m-Y') . '.pdf';
-        return $pdf->download($fileName);
+        $pdf = Pdf::loadView('admin.reports.financial_pdf', compact('reportData'))
+            ->setPaper('a4', 'portrait')
+            ->setOption([
+                'isHtml5ParserEnabled' => true,
+                'isRemoteEnabled'      => false,
+                'defaultFont'          => 'DejaVu Sans',
+            ]);
+
+        return $pdf->download($this->buildExportFilename($request, 'pdf'));
+    }
+
+    /**
+     * Menangani ekspor Laporan Keuangan lengkap ke Excel (multi-sheet).
+     */
+    public function exportFinancialExcel(Request $request)
+    {
+        @set_time_limit(120);
+
+        $reportData = $this->financialService->getFinancialReportForExport($request->all(), true);
+
+        return Excel::download(
+            new FinancialReportExport($reportData),
+            $this->buildExportFilename($request, 'xlsx')
+        );
+    }
+
+    private function buildExportFilename(Request $request, string $extension): string
+    {
+        $start = $request->input('start_date');
+        $end = $request->input('end_date');
+
+        if (!empty($start) && !empty($end)) {
+            $startStr = Carbon::parse($start)->format('Y-m-d');
+            $endStr = Carbon::parse($end)->format('Y-m-d');
+            return "laporan-keuangan-{$startStr}-sd-{$endStr}.{$extension}";
+        }
+
+        return 'laporan-keuangan-' . now()->format('Y-m-d') . ".{$extension}";
     }
 }

@@ -836,4 +836,90 @@ class FinancialTest extends TestCase
         $this->assertEquals(400000.0, (float) $report['total_expense']);
         $this->assertTrue($report['reconciliation']['is_balanced']);
     }
+
+    public function test_export_service_builds_summaries_without_loading_all_rows_unless_requested(): void
+    {
+        Auth::login($this->admin);
+        app(BranchContext::class)->setConsolidated($this->business->id);
+
+        CashFlow::withoutGlobalScopes()->create([
+            'business_id'    => $this->business->id,
+            'branch_id'      => $this->branch->id,
+            'type'           => 'income',
+            'flow_type'      => 'sale_direct',
+            'category_id'    => $this->opexCategory->id,
+            'amount'         => 150000,
+            'payment_method' => 'cash',
+            'funding_source' => 'drawer',
+            'affects_drawer' => 1,
+            'description'    => 'Penjualan Es Kristal Harian',
+            'date'           => '2026-11-10',
+            'created_by'     => $this->cashier->id,
+        ]);
+
+        CashFlow::withoutGlobalScopes()->create([
+            'business_id'    => $this->business->id,
+            'branch_id'      => $this->branch->id,
+            'type'           => 'expense',
+            'flow_type'      => 'expense',
+            'category_id'    => $this->opexCategory->id,
+            'amount'         => 45000,
+            'payment_method' => 'cash',
+            'funding_source' => 'drawer',
+            'affects_drawer' => 1,
+            'description'    => 'Bensin Operasional',
+            'date'           => '2026-11-10',
+            'created_by'     => $this->admin->id,
+        ]);
+
+        $filters = ['start_date' => '2026-11-01', 'end_date' => '2026-11-30'];
+        $service = app(FinancialService::class);
+
+        $pdfData = $service->getFinancialReportForExport($filters, false);
+        $this->assertEquals(2, $pdfData['cash_flows_count']);
+        $this->assertCount(0, $pdfData['cash_flows']);
+        $this->assertNotEmpty($pdfData['category_summary']);
+        $this->assertCount(1, $pdfData['daily_summary']);
+        $this->assertEquals(150000.0, (float) $pdfData['daily_summary'][0]['income']);
+        $this->assertEquals(45000.0, (float) $pdfData['daily_summary'][0]['real_expense']);
+        $this->assertCount(1, $pdfData['non_sale_flows']);
+
+        $excelData = $service->getFinancialReportForExport($filters, true);
+        $this->assertCount(2, $excelData['cash_flows']);
+    }
+
+    public function test_financial_report_pdf_and_excel_export_routes_return_valid_downloads(): void
+    {
+        CashFlow::withoutGlobalScopes()->create([
+            'business_id'    => $this->business->id,
+            'branch_id'      => $this->branch->id,
+            'type'           => 'income',
+            'flow_type'      => 'sale_direct',
+            'category_id'    => $this->opexCategory->id,
+            'amount'         => 100000,
+            'payment_method' => 'cash',
+            'funding_source' => 'drawer',
+            'affects_drawer' => 1,
+            'description'    => 'Penjualan Test Export',
+            'date'           => '2026-11-15',
+            'created_by'     => $this->cashier->id,
+        ]);
+
+        $pdfResponse = $this->actingAs($this->admin)->get(route('admin.reports.financial.export.pdf', [
+            'start_date' => '2026-11-01',
+            'end_date'   => '2026-11-30',
+        ]));
+        $pdfResponse->assertOk();
+        $this->assertStringContainsString('application/pdf', (string) $pdfResponse->headers->get('content-type'));
+
+        $excelResponse = $this->actingAs($this->admin)->get(route('admin.reports.financial.export.excel', [
+            'start_date' => '2026-11-01',
+            'end_date'   => '2026-11-30',
+        ]));
+        $excelResponse->assertOk();
+        $this->assertStringContainsString(
+            'spreadsheetml',
+            (string) $excelResponse->headers->get('content-type')
+        );
+    }
 }
