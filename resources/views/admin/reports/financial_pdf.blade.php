@@ -244,9 +244,6 @@
     $expenseCategories = $categorySummary->where('type', 'expense')->values();
     $dailySummary = collect($reportData['daily_summary'] ?? []);
     $dailyGroupedBy = $reportData['daily_summary_grouped_by'] ?? 'day';
-    $nonSaleFlows = collect($reportData['non_sale_flows'] ?? []);
-    $nonSaleTotalCount = (int) ($reportData['non_sale_flows_total_count'] ?? $nonSaleFlows->count());
-    $nonSaleLimit = (int) ($reportData['non_sale_flows_limit'] ?? 200);
     $totalFlowsCount = (int) ($reportData['cash_flows_count'] ?? 0);
 @endphp
 
@@ -552,55 +549,6 @@
                 <td class="text-end">Rp {{ number_format($dailySummary->sum('net'), 0, ',', '.') }}</td>
             </tr>
             @endif
-        </tbody>
-    </table>
-
-    {{-- Section 6: Rincian Pengeluaran & Mutasi Non-Penjualan --}}
-    <div class="section-title">6. Rincian Pengeluaran &amp; Mutasi Non-Penjualan</div>
-    <div class="info-box">
-        Periode ini memiliki total <strong>{{ number_format($totalFlowsCount, 0, ',', '.') }} mutasi kas</strong>.
-        Agar PDF cepat diunduh dan ringkas dibaca, transaksi penjualan eceran &amp; pelunasan kasbon per nota dirangkum pada tabel Kategori &amp; Harian di atas.
-        Untuk audit rincian seluruh {{ number_format($totalFlowsCount, 0, ',', '.') }} baris transaksi mentah, gunakan tombol <strong>Ekspor Excel (.xlsx)</strong>.
-        @if ($nonSaleTotalCount > $nonSaleLimit)
-            <br><em>Catatan: Menampilkan {{ number_format($nonSaleLimit, 0, ',', '.') }} mutasi non-penjualan terbaru dari total {{ number_format($nonSaleTotalCount, 0, ',', '.') }} baris.</em>
-        @endif
-    </div>
-
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th style="width: 13%;">Tanggal</th>
-                <th style="width: 24%;">Jenis / Kategori</th>
-                <th style="width: 13%;">Metode</th>
-                <th style="width: 34%;">Deskripsi</th>
-                <th style="width: 16%;" class="text-end">Nominal</th>
-            </tr>
-        </thead>
-        <tbody>
-            @forelse ($nonSaleFlows as $flow)
-            @php
-                $isIncome = $flow->type === 'income';
-                $flowLabel = \App\Support\CashFlowPresentation::flowTypeLabel($flow);
-                $catName = $flow->category->name ?? 'Tanpa Kategori';
-                $pmLabel = strtoupper(str_replace('-', ' ', (string) ($flow->payment_method ?: 'cash')));
-            @endphp
-            <tr>
-                <td>{{ \Carbon\Carbon::parse($flow->date)->isoFormat('D MMM YYYY') }}</td>
-                <td>
-                    <strong>{{ $catName }}</strong><br>
-                    <span class="small text-muted">{{ $flowLabel }}</span>
-                </td>
-                <td>{{ $pmLabel }}</td>
-                <td>{{ $flow->description ?: '-' }}</td>
-                <td class="text-end fw-bold {{ $isIncome ? 'text-success' : 'text-danger' }}">
-                    {{ $isIncome ? '+' : '-' }} Rp {{ number_format($flow->amount ?? 0, 0, ',', '.') }}
-                </td>
-            </tr>
-            @empty
-            <tr>
-                <td colspan="5" class="text-center text-muted">Tidak ada mutasi pengeluaran / non-penjualan pada periode ini.</td>
-            </tr>
-            @endforelse
         </tbody>
     </table>
 </body>

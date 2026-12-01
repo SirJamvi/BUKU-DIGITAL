@@ -67,13 +67,13 @@ class ReportController extends Controller
     }
 
     /**
-     * Menangani ekspor Laporan Keuangan lengkap ke Excel (multi-sheet).
+     * Menangani ekspor Laporan Keuangan ke Excel (ringkasan terstruktur tanpa rincian baris mentah).
      */
     public function exportFinancialExcel(Request $request)
     {
         @set_time_limit(120);
 
-        $reportData = $this->financialService->getFinancialReportForExport($request->all(), true);
+        $reportData = $this->financialService->getFinancialReportForExport($request->all(), false);
 
         return Excel::download(
             new FinancialReportExport($reportData),

@@ -9,7 +9,7 @@ class CashFlowPresentation
     /**
      * Mengembalikan label Bahasa Indonesia untuk flow_type.
      */
-    public static function flowTypeLabel(string|CashFlow|null $flowOrType): string
+    public static function flowTypeLabel(string|CashFlow|array|null $flowOrType): string
     {
         $flowType = self::resolveFlowType($flowOrType);
         $categoryType = self::resolveCategoryType($flowOrType);
@@ -33,7 +33,7 @@ class CashFlowPresentation
     /**
      * Mengembalikan class badge CSS untuk flow_type.
      */
-    public static function flowTypeBadgeClass(string|CashFlow|null $flowOrType): string
+    public static function flowTypeBadgeClass(string|CashFlow|array|null $flowOrType): string
     {
         $flowType = self::resolveFlowType($flowOrType);
         $categoryType = self::resolveCategoryType($flowOrType);
@@ -219,7 +219,7 @@ class CashFlowPresentation
         }
 
         if (is_array($item)) {
-            return $item['flow_type'] ?? ($item['type'] === 'income' ? 'sale_direct' : 'expense');
+            return $item['flow_type'] ?? (($item['type'] ?? null) === 'income' ? 'sale_direct' : 'expense');
         }
 
         return is_string($item) ? $item : 'expense';

@@ -18,7 +18,6 @@ class FinancialReportExport implements WithMultipleSheets
     {
         return [
             new FinancialSummarySheet($this->reportData),
-            new FinancialCashFlowsSheet($this->reportData),
         ];
     }
 }

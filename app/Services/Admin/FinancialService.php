@@ -495,6 +495,7 @@ class FinancialService
                     'type'          => $row->type,
                     'flow_type'     => $flowType,
                     'flow_label'    => CashFlowPresentation::flowTypeLabel([
+                        'type'          => $row->type,
                         'flow_type'     => $row->flow_type,
                         'category_type' => $cat?->category_type,
                     ]),
@@ -576,25 +577,7 @@ class FinancialService
             })->values()->all();
         }
 
-        // 3. Rincian Mutasi Non-Penjualan (maks 200 baris di PDF agar render DomPDF tetap instan)
-        $nonSaleFlowsLimit = 200;
-        $nonSaleBaseQuery = CashFlow::where('business_id', $businessId)
-            ->whereIn('type', ['income', 'expense'])
-            ->where(function ($q) {
-                $q->whereNull('flow_type')
-                  ->orWhereNotIn('flow_type', ['sale_direct', 'debt_settlement']);
-            });
-        $this->applyDateFilters($nonSaleBaseQuery, $filters, 'date');
-
-        $nonSaleFlowsTotalCount = (int) (clone $nonSaleBaseQuery)->count();
-        $nonSaleFlows = $nonSaleBaseQuery
-            ->with(['category:id,name,category_type,is_cogs'])
-            ->orderByDesc('date')
-            ->orderByDesc('id')
-            ->limit($nonSaleFlowsLimit)
-            ->get();
-
-        // 4. Data lengkap seluruh mutasi hanya dimuat jika dibutuhkan (Ekspor Excel)
+        // 3. Data lengkap seluruh mutasi hanya dimuat jika dibutuhkan secara eksplisit
         $cashFlows = collect();
         if ($includeAllCashFlows) {
             $cashFlowQuery = CashFlow::where('business_id', $businessId)
@@ -617,9 +600,6 @@ class FinancialService
             'category_summary'            => $categorySummary,
             'daily_summary'               => $dailySummary,
             'daily_summary_grouped_by'    => $dailyGroupedBy,
-            'non_sale_flows'              => $nonSaleFlows,
-            'non_sale_flows_total_count'  => $nonSaleFlowsTotalCount,
-            'non_sale_flows_limit'        => $nonSaleFlowsLimit,
             'total_income'                => $totalIncome,
             'total_cogs'                  => $totalCogs,
             'total_expense'               => $totalExpense,

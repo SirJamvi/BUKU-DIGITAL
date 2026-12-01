@@ -879,10 +879,12 @@ class FinancialTest extends TestCase
         $this->assertEquals(2, $pdfData['cash_flows_count']);
         $this->assertCount(0, $pdfData['cash_flows']);
         $this->assertNotEmpty($pdfData['category_summary']);
+        $labels = collect($pdfData['category_summary'])->pluck('flow_label')->all();
+        $this->assertContains('Penjualan Langsung', $labels);
+        $this->assertContains('Beban Operasional', $labels);
         $this->assertCount(1, $pdfData['daily_summary']);
         $this->assertEquals(150000.0, (float) $pdfData['daily_summary'][0]['income']);
         $this->assertEquals(45000.0, (float) $pdfData['daily_summary'][0]['real_expense']);
-        $this->assertCount(1, $pdfData['non_sale_flows']);
 
         $excelData = $service->getFinancialReportForExport($filters, true);
         $this->assertCount(2, $excelData['cash_flows']);
