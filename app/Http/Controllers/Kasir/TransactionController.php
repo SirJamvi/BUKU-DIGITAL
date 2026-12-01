@@ -83,111 +83,132 @@ class TransactionController extends Controller
             $user = Auth::user();
             $isAdmin = (method_exists($user, 'isAdmin') && $user->isAdmin()) || in_array($user->role ?? '', ['admin', 'owner']);
             $cashDestination = $request->cash_destination ?? 'drawer';
+            $businessId = (int) $user->business_id;
 
-            $proofPath = null;
-            if ($request->hasFile('payment_proof')) {
-                $proofPath = \App\Services\ProofUploadService::uploadPaymentProof($request->file('payment_proof'));
-            }
+            $alreadyHandledError = DB::transaction(function () use ($request, $transaction, $activeBranchId, $isCash, $user, $isAdmin, $cashDestination, $businessId) {
+                $lockedTx = Transaction::withoutGlobalScope('branch')
+                    ->with('branch')
+                    ->where('business_id', $businessId)
+                    ->where('id', $transaction->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-            // Tentukan tanggal buku pencatatan cash flow:
-            // Jika Cash, selalu masuk kas hari ini (koreksi lupa update dikunci untuk uang tunai fisik)
-            $settlementDate = (!$isCash && $request->settlement_date_mode === 'nota_date')
-                ? \Carbon\Carbon::parse($transaction->transaction_date)->startOfDay()
-                : now();
-
-            $originBranchName = $transaction->branch ? $transaction->branch->name : 'Cabang Asal';
-            $isCrossBranch = ((int) $transaction->branch_id !== (int) $activeBranchId);
-
-            // 1. Update status transaksi
-            $txUpdate = [
-                'payment_status'            => 'paid',
-                'initial_payment_method'    => $transaction->initial_payment_method ?: ($transaction->payment_method ?: 'kasbon'),
-                'settlement_payment_method' => $request->payment_method,
-                'settled_at'                => now(),
-                'payment_method'            => $request->payment_method,
-            ];
-            if ($proofPath) {
-                $txUpdate['payment_proof'] = $proofPath;
-            }
-            $transaction->update($txUpdate);
-
-            // Kunci periode pembukuan bulanan
-            \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
-                (int) $transaction->business_id,
-                $activeBranchId ? (int) $activeBranchId : null,
-                $settlementDate
-            );
-
-            $notesPrefix = '[Pelunasan di ' . ($user->branch->name ?? 'Cabang Kasir');
-            if ($isCrossBranch) {
-                $notesPrefix .= ' (Nota Asal: ' . $originBranchName . ')';
-            }
-            if ($request->filled('settlement_notes')) {
-                $notesPrefix .= ' - ' . $request->settlement_notes;
-            }
-            $notesPrefix .= ']';
-
-            $transaction->update([
-                'notes' => ($transaction->notes ? $transaction->notes . ' | ' : '') . $notesPrefix
-            ]);
-
-            // 2. Catat ke CashFlow (dengan alokasi tanggal pembukuan yang dipilih kasir)
-            $desc = 'Pelunasan Transaksi Kasbon #' . str_pad($transaction->id, 6, '0', STR_PAD_LEFT);
-            if ($isCrossBranch) {
-                $desc .= ' [Asal: ' . $originBranchName . ']';
-            }
-            if ($request->filled('settlement_notes')) {
-                $desc .= ' (' . $request->settlement_notes . ')';
-            }
-            if ($request->settlement_date_mode === 'nota_date') {
-                $desc .= ' [Koreksi Nota Tgl ' . \Carbon\Carbon::parse($transaction->transaction_date)->format('d/m/Y') . ']';
-            }
-
-            if ($isAdmin) {
-                $affectsDrawer = ($isCash && $cashDestination === 'drawer') ? 1 : 0;
-                $creatorId = ($isCash && $cashDestination === 'drawer' && $transaction->created_by)
-                    ? $transaction->created_by
-                    : Auth::id();
-            } else {
-                $affectsDrawer = $isCash ? 1 : 0;
-                $creatorId = Auth::id();
-            }
-
-            $incomeCat = \App\Models\ExpenseCategory::where('business_id', $transaction->business_id)
-                ->where('type', 'income')
-                ->first();
-            $categoryId = $incomeCat ? $incomeCat->id : 1;
-
-            $payable = (float) $transaction->effective_payable_amount;
-
-            if ($payable > 0) {
-                \App\Models\CashFlow::create([
-                    'business_id'    => $transaction->business_id,
-                    'branch_id'      => $activeBranchId, // Dicatat pada cabang kasir penerima dana
-                    'type'           => 'income',
-                    'flow_type'      => 'debt_settlement',
-                    'reference_type' => 'transaction',
-                    'category_id'    => $categoryId,
-                    'payment_method' => $request->payment_method,
-                    'funding_source' => $affectsDrawer ? 'drawer' : 'owner',
-                    'affects_drawer' => $affectsDrawer,
-                    'amount'         => $payable,
-                    'description'    => $desc,
-                    'date'           => $settlementDate,
-                    'reference_id'   => $transaction->id,
-                    'created_by'     => $creatorId,
-                ]);
-            }
-
-            // Tambahkan akumulasi belanja customer jika transaksi sebelumnya pending
-            if ($transaction->customer_id) {
-                $customer = \App\Models\Customer::find($transaction->customer_id);
-                if ($customer) {
-                    $customer->increment('total_purchases', $transaction->total_amount);
+                if ($lockedTx->status === 'cancelled' || !empty($lockedTx->voided_at)) {
+                    return "Transaksi #{$lockedTx->id} sudah dibatalkan (Void) dan tidak dapat dilunasi.";
                 }
+
+                if ($lockedTx->payment_status === 'paid') {
+                    return "Transaksi #{$lockedTx->id} sudah dilunasi sebelumnya.";
+                }
+
+                // Tentukan tanggal buku pencatatan cash flow:
+                // Jika Cash, selalu masuk kas hari ini (koreksi lupa update dikunci untuk uang tunai fisik)
+                $settlementDate = (!$isCash && $request->settlement_date_mode === 'nota_date')
+                    ? \Carbon\Carbon::parse($lockedTx->transaction_date)->startOfDay()
+                    : now();
+
+                // Kunci periode pembukuan bulanan
+                \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
+                    (int) $lockedTx->business_id,
+                    $activeBranchId ? (int) $activeBranchId : null,
+                    $settlementDate
+                );
+
+                $proofPath = null;
+                if ($request->hasFile('payment_proof')) {
+                    $proofPath = \App\Services\ProofUploadService::uploadPaymentProof($request->file('payment_proof'));
+                }
+
+                $originBranchName = $lockedTx->branch ? $lockedTx->branch->name : 'Cabang Asal';
+                $isCrossBranch = ((int) $lockedTx->branch_id !== (int) $activeBranchId);
+
+                $notesPrefix = '[Pelunasan di ' . ($user->branch->name ?? 'Cabang Kasir');
+                if ($isCrossBranch) {
+                    $notesPrefix .= ' (Nota Asal: ' . $originBranchName . ')';
+                }
+                if ($request->filled('settlement_notes')) {
+                    $notesPrefix .= ' - ' . $request->settlement_notes;
+                }
+                $notesPrefix .= ']';
+
+                // 1. Update status transaksi
+                $txUpdate = [
+                    'payment_status'            => 'paid',
+                    'initial_payment_method'    => $lockedTx->initial_payment_method ?: ($lockedTx->payment_method ?: 'kasbon'),
+                    'settlement_payment_method' => $request->payment_method,
+                    'settled_at'                => now(),
+                    'payment_method'            => $request->payment_method,
+                    'notes'                     => ($lockedTx->notes ? $lockedTx->notes . ' | ' : '') . $notesPrefix,
+                ];
+                if ($proofPath) {
+                    $txUpdate['payment_proof'] = $proofPath;
+                }
+                $lockedTx->update($txUpdate);
+
+                // 2. Catat ke CashFlow (dengan alokasi tanggal pembukuan yang dipilih kasir)
+                $desc = 'Pelunasan Transaksi Kasbon #' . str_pad($lockedTx->id, 6, '0', STR_PAD_LEFT);
+                if ($isCrossBranch) {
+                    $desc .= ' [Asal: ' . $originBranchName . ']';
+                }
+                if ($request->filled('settlement_notes')) {
+                    $desc .= ' (' . $request->settlement_notes . ')';
+                }
+                if ($request->settlement_date_mode === 'nota_date') {
+                    $desc .= ' [Koreksi Nota Tgl ' . \Carbon\Carbon::parse($lockedTx->transaction_date)->format('d/m/Y') . ']';
+                }
+
+                if ($isAdmin) {
+                    $affectsDrawer = ($isCash && $cashDestination === 'drawer') ? 1 : 0;
+                    $creatorId = ($isCash && $cashDestination === 'drawer' && $lockedTx->created_by)
+                        ? $lockedTx->created_by
+                        : Auth::id();
+                } else {
+                    $affectsDrawer = $isCash ? 1 : 0;
+                    $creatorId = Auth::id();
+                }
+
+                $incomeCat = \App\Models\ExpenseCategory::where('business_id', $lockedTx->business_id)
+                    ->where('type', 'income')
+                    ->first();
+                $categoryId = $incomeCat ? $incomeCat->id : 1;
+
+                $payable = (float) $lockedTx->effective_payable_amount;
+
+                if ($payable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $lockedTx->business_id, (int) $lockedTx->id)) {
+                    \App\Models\CashFlow::create([
+                        'business_id'    => $lockedTx->business_id,
+                        'branch_id'      => $activeBranchId, // Dicatat pada cabang kasir penerima dana
+                        'type'           => 'income',
+                        'flow_type'      => 'debt_settlement',
+                        'reference_type' => 'transaction',
+                        'category_id'    => $categoryId,
+                        'payment_method' => $request->payment_method,
+                        'funding_source' => $affectsDrawer ? 'drawer' : 'owner',
+                        'affects_drawer' => $affectsDrawer,
+                        'amount'         => $payable,
+                        'description'    => $desc,
+                        'date'           => $settlementDate,
+                        'reference_id'   => $lockedTx->id,
+                        'created_by'     => $creatorId,
+                    ]);
+                }
+
+                // Tambahkan akumulasi belanja customer jika transaksi sebelumnya pending
+                if ($lockedTx->customer_id) {
+                    $customer = \App\Models\Customer::find($lockedTx->customer_id);
+                    if ($customer) {
+                        $customer->increment('total_purchases', $lockedTx->total_amount);
+                    }
+                }
+
+                return null;
+            });
+
+            if ($alreadyHandledError !== null) {
+                return back()->with('error', $alreadyHandledError);
             }
 
-            \App\Support\BranchCache::flush($transaction->business_id);
+            \App\Support\BranchCache::flush($businessId);
 
             return back()->with('success', 'Transaksi berhasil divalidasi dan dicatat sebagai Lunas.');
         } catch (\Exception $e) {
@@ -246,38 +267,45 @@ class TransactionController extends Controller
         $businessId = (int) Auth::user()->business_id;
         $transactionIds = array_values(array_unique(array_map('intval', $validated['transaction_ids'])));
 
-        // Pastikan transaksi yang diubah benar-benar milik bisnis ini dan statusnya masih pending (lintas cabang diizinkan, kecualikan void)
-        $transactions = Transaction::withoutGlobalScope('branch')
-            ->with(['branch', 'customer'])
-            ->whereIn('id', $transactionIds)
-            ->where('business_id', $businessId)
-            ->where('status', '!=', 'cancelled')
-            ->whereNull('voided_at')
-            ->where('payment_status', 'pending')
-            ->orderBy('transaction_date', 'asc')
-            ->orderBy('id', 'asc')
-            ->get();
-
-        if ($transactions->count() !== count($transactionIds)) {
-            abort(404, 'Satu atau lebih transaksi bukan milik bisnis Anda atau sudah lunas.');
-        }
-
-        // Validasi kepemilikan pelanggan terdaftar jika memakai deposit atau menitipkan kelebihan deposit
-        $customerIds = $transactions->pluck('customer_id')->unique()->values();
-        $singleCustomerId = ($customerIds->count() === 1 && !empty($customerIds->first()))
-            ? (int) $customerIds->first()
-            : null;
-
-        if ($isDepositPayment && !$singleCustomerId) {
-            return back()->with('error', 'Pelunasan menggunakan Saldo Deposit hanya berlaku untuk satu pelanggan terdaftar yang sama.');
-        }
-
-        if ($depositOverpayment > 0 && !$singleCustomerId) {
-            return back()->with('error', 'Kelebihan bayar tidak dapat disimpan ke Saldo Deposit untuk Pelanggan Umum atau gabungan lintas pelanggan.');
-        }
-
         try {
             DB::beginTransaction();
+
+            // Kunci baris transaksi di dalam DB transaction untuk mencegah klik ganda / race condition pelunasan massal
+            $transactions = Transaction::withoutGlobalScope('branch')
+                ->with(['branch', 'customer'])
+                ->whereIn('id', $transactionIds)
+                ->where('business_id', $businessId)
+                ->where('status', '!=', 'cancelled')
+                ->whereNull('voided_at')
+                ->where('payment_status', 'pending')
+                ->orderBy('transaction_date', 'asc')
+                ->orderBy('id', 'asc')
+                ->lockForUpdate()
+                ->get();
+
+            if ($transactions->count() !== count($transactionIds)) {
+                DB::rollBack();
+
+                return back()->with('error', 'Satu atau lebih transaksi sudah dilunasi atau tidak valid. Silakan muat ulang halaman.');
+            }
+
+            // Validasi kepemilikan pelanggan terdaftar jika memakai deposit atau menitipkan kelebihan deposit
+            $customerIds = $transactions->pluck('customer_id')->unique()->values();
+            $singleCustomerId = ($customerIds->count() === 1 && !empty($customerIds->first()))
+                ? (int) $customerIds->first()
+                : null;
+
+            if ($isDepositPayment && !$singleCustomerId) {
+                DB::rollBack();
+
+                return back()->with('error', 'Pelunasan menggunakan Saldo Deposit hanya berlaku untuk satu pelanggan terdaftar yang sama.');
+            }
+
+            if ($depositOverpayment > 0 && !$singleCustomerId) {
+                DB::rollBack();
+
+                return back()->with('error', 'Kelebihan bayar tidak dapat disimpan ke Saldo Deposit untuk Pelanggan Umum atau gabungan lintas pelanggan.');
+            }
 
             // =================================================================
             // JALUR A: PELUNASAN MENGGUNAKAN SALDO DEPOSIT PELANGGAN (KETAT)
@@ -459,7 +487,7 @@ class TransactionController extends Controller
 
                 $payable = (float) $transaction->effective_payable_amount;
 
-                if ($payable > 0) {
+                if ($payable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $transaction->business_id, (int) $transaction->id)) {
                     CashFlow::create([
                         'business_id'    => $transaction->business_id,
                         'branch_id'      => $activeBranchId, // Laci kasir penerima
@@ -539,30 +567,43 @@ class TransactionController extends Controller
         $businessId = (int) Auth::user()->business_id;
         $tripCode = $validated['trip_code'];
 
-        $transactions = Transaction::with(['customer', 'branch'])
-            ->where('business_id', $businessId)
-            ->where('delivery_trip_code', $tripCode)
-            ->where('status', '!=', 'cancelled')
-            ->whereNull('voided_at')
-            ->get();
-
-        if ($transactions->isEmpty()) {
-            return back()->with('error', 'Tidak ditemukan transaksi valid untuk nomor pengiriman ini.');
-        }
-
-        $activeBranchId = app(\App\Support\BranchContext::class)->getBranchId()
-            ?: (int) $transactions->first()->branch_id;
-        $activeBranchName = Auth::user()->branch->name ?? 'Cabang Kasir';
-
-        $incomeCat = \App\Models\ExpenseCategory::where('business_id', $businessId)
-            ->where('type', 'income')
-            ->first();
-        $categoryId = $incomeCat ? $incomeCat->id : 1;
-
         $uploadedProofPaths = [];
 
         try {
             DB::beginTransaction();
+
+            $transactions = Transaction::with(['customer', 'branch'])
+                ->where('business_id', $businessId)
+                ->where('delivery_trip_code', $tripCode)
+                ->where('status', '!=', 'cancelled')
+                ->whereNull('voided_at')
+                ->lockForUpdate()
+                ->get();
+
+            if ($transactions->isEmpty()) {
+                DB::rollBack();
+
+                return back()->with('error', 'Tidak ditemukan transaksi valid untuk nomor pengiriman ini.');
+            }
+
+            $allAlreadyDelivered = $transactions->every(function ($tx) {
+                return $tx->order_status === 'delivered' || $tx->delivery_status === 'delivered';
+            });
+
+            if ($allAlreadyDelivered) {
+                DB::rollBack();
+
+                return back()->with('error', "Pengiriman {$tripCode} sudah diselesaikan sebelumnya.");
+            }
+
+            $activeBranchId = app(\App\Support\BranchContext::class)->getBranchId()
+                ?: (int) $transactions->first()->branch_id;
+            $activeBranchName = Auth::user()->branch->name ?? 'Cabang Kasir';
+
+            $incomeCat = \App\Models\ExpenseCategory::where('business_id', $businessId)
+                ->where('type', 'income')
+                ->first();
+            $categoryId = $incomeCat ? $incomeCat->id : 1;
 
             $paidCount = 0;
             $kasbonCount = 0;
@@ -708,7 +749,7 @@ class TransactionController extends Controller
                         $oldKb->update($kbUpdate);
 
                         $kbPayable = round((float) $oldKb->effective_payable_amount, 2);
-                        if ($kbPayable > 0) {
+                        if ($kbPayable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $oldKb->business_id, (int) $oldKb->id)) {
                             $kbDesc = 'Pelunasan Kasbon (Sekalian Trip ' . $tripCode . ') #' . str_pad($oldKb->id, 6, '0', STR_PAD_LEFT)
                                 . ' (' . ($oldKb->customer->name ?? 'Pelanggan') . ')';
                             if ($isCrossBranch) {
@@ -750,6 +791,7 @@ class TransactionController extends Controller
 
                 // 2B. Update & Catat Order Pengiriman Saat Ini
                 if ($isOrderSettled) {
+                    $wasAlreadyPaid = ($transaction->payment_status === 'paid');
                     $paidCount++;
 
                     $settlementDate = (!$isCashChosen && $dateMode === 'nota_date')
@@ -790,7 +832,7 @@ class TransactionController extends Controller
 
                     $payable = round((float) $transaction->effective_payable_amount, 2);
 
-                    if ($payable > 0) {
+                    if (!$wasAlreadyPaid && $payable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $transaction->business_id, (int) $transaction->id)) {
                         CashFlow::create([
                             'business_id'    => $transaction->business_id,
                             'branch_id'      => $activeBranchId,
@@ -809,7 +851,7 @@ class TransactionController extends Controller
                         ]);
                     }
 
-                    if ($transaction->customer_id) {
+                    if (!$wasAlreadyPaid && $transaction->customer_id) {
                         \App\Models\Customer::where('id', $transaction->customer_id)
                             ->increment('total_purchases', $transaction->total_amount);
                     }
@@ -913,5 +955,25 @@ class TransactionController extends Controller
         } catch (\Exception $e) {
             return back()->with('error', 'Gagal mencatat deposit pelanggan: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Mengecek apakah transaksi sudah memiliki entri CashFlow income non-deposit
+     * (lintas cabang) untuk menjamin idempotency pelunasan.
+     */
+    private function hasNonDepositIncomeCashFlow(int $businessId, int $transactionId): bool
+    {
+        return CashFlow::withoutGlobalScope('branch')
+            ->where('business_id', $businessId)
+            ->where('type', 'income')
+            ->where(function ($q) use ($transactionId) {
+                $q->where('reference_id', (string) $transactionId)
+                  ->orWhere('reference_id', 'TX-' . $transactionId);
+            })
+            ->where(function ($q) {
+                $q->whereNull('flow_type')
+                  ->orWhere('flow_type', '!=', 'customer_deposit');
+            })
+            ->exists();
     }
 }

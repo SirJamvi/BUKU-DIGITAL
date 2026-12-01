@@ -73,14 +73,25 @@ class TransactionService
     public function updateTransaction(Transaction $transaction, array $data): Transaction
     {
         return DB::transaction(function () use ($transaction, $data) {
+            $transaction = Transaction::withoutGlobalScopes()
+                ->with('details')
+                ->lockForUpdate()
+                ->findOrFail($transaction->id);
+
+            $branchId = $transaction->branch_id;
+            $businessId = $transaction->business_id;
+
+            \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
+                (int) $businessId,
+                $branchId ? (int) $branchId : null,
+                $transaction->transaction_date ?? now()
+            );
+
             // Kumpulkan snapshot lama per product_id menurut urutan id detail (FIFO queue)
             $oldSnapshotsByProduct = [];
             foreach ($transaction->details()->orderBy('id')->get() as $oldDetail) {
                 $oldSnapshotsByProduct[$oldDetail->product_id][] = (float) ($oldDetail->cost_price ?? 0);
             }
-
-            $branchId = $transaction->branch_id;
-            $businessId = $transaction->business_id;
 
             // 1. Kembalikan stok dari item-item lama ke inventaris cabang transaksi
             foreach ($transaction->details as $oldDetail) {
@@ -157,64 +168,88 @@ class TransactionService
                 ]);
             }
 
-            // 3. Perbarui data transaksi utama
+            // 3. Perbarui data transaksi utama & hitung ulang net_payable_amount
             $paymentMethod = $data['payment_method'];
             $isKasbon = strtolower($paymentMethod) === 'kasbon' || (($data['payment_status'] ?? '') === 'pending');
 
-            $updatePayload = [
-                'total_amount'    => $data['total_amount'],
-                'customer_id'     => $data['customer_id'] ?? null,
-                'payment_method'  => $paymentMethod,
-                'notes'           => $data['notes'] ?? null,
-            ];
+            $newTotal = round((float) $data['total_amount'], 2);
+            $depositUsed = min($newTotal, max(0.0, round((float) ($transaction->deposit_used ?? 0), 2)));
+            $netPayable = max(0.0, round($newTotal - $depositUsed, 2));
 
-            if ($isKasbon) {
-                $updatePayload['payment_status'] = 'pending';
-            } elseif (isset($data['payment_status'])) {
-                $updatePayload['payment_status'] = $data['payment_status'];
-            }
+            $updatePayload = [
+                'total_amount'       => $newTotal,
+                'deposit_used'       => $depositUsed,
+                'net_payable_amount' => $netPayable,
+                'customer_id'        => $data['customer_id'] ?? null,
+                'payment_method'     => $paymentMethod,
+                'payment_status'     => $isKasbon ? 'pending' : ($data['payment_status'] ?? 'paid'),
+                'notes'              => $data['notes'] ?? null,
+            ];
 
             $transaction->update($updatePayload);
 
-            // 4. [BARU] Sinkronisasi Arus Kas (CashFlow)
-            // Jika statusnya pending / kasbon, hapus record CashFlow pemasukannya
-            if ($transaction->payment_status === 'pending' || $isKasbon) {
-                CashFlow::where('business_id', $transaction->business_id)
-                    ->where(function ($q) use ($transaction) {
-                        $q->where('reference_id', (string) $transaction->id)
-                          ->orWhere('reference_id', 'TX-' . $transaction->id);
-                    })
-                    ->where('type', 'income')
-                    ->delete();
-            } else {
-                // Jika lunas (paid), sinkronkan nominal & payment_method di cash_flow
-                $cashFlow = CashFlow::where('business_id', $transaction->business_id)
-                    ->where(function ($q) use ($transaction) {
-                        $q->where('reference_id', (string) $transaction->id)
-                          ->orWhere('reference_id', 'TX-' . $transaction->id);
-                    })
-                    ->where('type', 'income')
-                    ->first();
+            // 4. Sinkronisasi Arus Kas (CashFlow) lintas cabang (abaikan mutasi customer_deposit)
+            $existingIncomeFlows = CashFlow::withoutGlobalScope('branch')
+                ->where('business_id', $businessId)
+                ->where('type', 'income')
+                ->where(function ($q) use ($transaction) {
+                    $q->where('reference_id', (string) $transaction->id)
+                      ->orWhere('reference_id', 'TX-' . $transaction->id);
+                })
+                ->where(function ($q) {
+                    $q->whereNull('flow_type')
+                      ->orWhere('flow_type', '!=', 'customer_deposit');
+                })
+                ->orderBy('id')
+                ->get();
 
+            if ($transaction->payment_status === 'pending' || $netPayable <= 0) {
+                if ($existingIncomeFlows->isNotEmpty()) {
+                    CashFlow::withoutGlobalScope('branch')
+                        ->whereIn('id', $existingIncomeFlows->pluck('id')->all())
+                        ->delete();
+                }
+            } else {
                 $isCash = strtolower($transaction->payment_method ?? '') === 'cash';
-                if ($cashFlow) {
-                    $cashFlow->update([
-                        'amount'         => $transaction->total_amount,
+                $primaryFlow = $existingIncomeFlows->first();
+
+                if ($primaryFlow) {
+                    $flowUpdate = [
+                        'amount'         => $netPayable,
                         'payment_method' => $transaction->payment_method,
                         'funding_source' => $isCash ? 'drawer' : 'owner',
                         'affects_drawer' => $isCash ? 1 : 0,
-                    ]);
+                    ];
+
+                    if (empty($primaryFlow->flow_type) || $primaryFlow->flow_type === 'expense') {
+                        $flowUpdate['flow_type'] = 'sale_direct';
+                    }
+
+                    $primaryFlow->update($flowUpdate);
+
+                    // Bersihkan duplikat jika ada lebih dari 1 baris CashFlow income untuk transaksi ini
+                    if ($existingIncomeFlows->count() > 1) {
+                        CashFlow::withoutGlobalScope('branch')
+                            ->whereIn('id', $existingIncomeFlows->slice(1)->pluck('id')->all())
+                            ->delete();
+                    }
                 } else {
-                    // Jika sebelumnya pending lalu diubah menjadi lunas, buatkan cash_flow
+                    $incomeCat = \App\Models\ExpenseCategory::where('business_id', $businessId)
+                        ->where('type', 'income')
+                        ->first();
+                    $categoryId = $incomeCat ? $incomeCat->id : 1;
+
                     CashFlow::create([
                         'business_id'    => $transaction->business_id,
                         'branch_id'      => $transaction->branch_id,
                         'type'           => 'income',
-                        'category_id'    => 1,
+                        'flow_type'      => 'sale_direct',
+                        'reference_type' => 'transaction',
+                        'category_id'    => $categoryId,
                         'payment_method' => $transaction->payment_method,
                         'funding_source' => $isCash ? 'drawer' : 'owner',
                         'affects_drawer' => $isCash ? 1 : 0,
-                        'amount'         => $transaction->total_amount,
+                        'amount'         => $netPayable,
                         'description'    => 'Pendapatan dari penjualan #' . $transaction->id,
                         'date'           => $transaction->transaction_date ?? now(),
                         'reference_id'   => $transaction->id,

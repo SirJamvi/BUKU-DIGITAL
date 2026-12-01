@@ -13,6 +13,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Carbon\Carbon;
 
 class TransactionController extends Controller
@@ -87,65 +88,122 @@ class TransactionController extends Controller
 
         try {
             $cashDestination = $request->cash_destination ?? 'drawer';
+            $businessId = (int) Auth::user()->business_id;
 
-            $proofPath = null;
-            if ($request->hasFile('payment_proof')) {
-                $proofPath = \App\Services\ProofUploadService::uploadPaymentProof($request->file('payment_proof'));
+            $errorMessage = DB::transaction(function () use ($request, $transaction, $isCash, $cashDestination, $businessId) {
+                $lockedTx = Transaction::withoutGlobalScope('branch')
+                    ->where('business_id', $businessId)
+                    ->where('id', $transaction->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($lockedTx->status === 'cancelled' || !empty($lockedTx->voided_at)) {
+                    return "Transaksi #{$lockedTx->id} sudah dibatalkan (Void) dan tidak dapat dilunasi.";
+                }
+
+                if ($lockedTx->payment_status === 'paid') {
+                    return "Transaksi #{$lockedTx->id} sudah dilunasi sebelumnya.";
+                }
+
+                // Tentukan tanggal buku pencatatan cash flow:
+                // Jika Cash, selalu masuk kas hari ini (koreksi lupa update dikunci)
+                $settlementDate = (!$isCash && $request->settlement_date_mode === 'nota_date')
+                    ? Carbon::parse($lockedTx->transaction_date)->startOfDay()
+                    : now();
+
+                \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
+                    (int) $lockedTx->business_id,
+                    $lockedTx->branch_id ? (int) $lockedTx->branch_id : null,
+                    $settlementDate
+                );
+
+                $proofPath = null;
+                if ($request->hasFile('payment_proof')) {
+                    $proofPath = \App\Services\ProofUploadService::uploadPaymentProof($request->file('payment_proof'));
+                }
+
+                $txUpdate = [
+                    'payment_status'            => 'paid',
+                    'initial_payment_method'    => $lockedTx->initial_payment_method ?: ($lockedTx->payment_method ?: 'kasbon'),
+                    'settlement_payment_method' => $request->payment_method,
+                    'settled_at'                => now(),
+                    'payment_method'            => $request->payment_method,
+                ];
+                if ($proofPath) {
+                    $txUpdate['payment_proof'] = $proofPath;
+                }
+                if ($request->filled('settlement_notes')) {
+                    $txUpdate['notes'] = ($lockedTx->notes ? $lockedTx->notes . ' | ' : '') . '[Pelunasan: ' . $request->settlement_notes . ']';
+                }
+                $lockedTx->update($txUpdate);
+
+                $desc = 'Pelunasan Transaksi Kasbon #' . str_pad($lockedTx->id, 6, '0', STR_PAD_LEFT);
+                if ($request->filled('settlement_notes')) {
+                    $desc .= ' (' . $request->settlement_notes . ')';
+                }
+                if ($request->settlement_date_mode === 'nota_date') {
+                    $desc .= ' [Koreksi Nota Tgl ' . Carbon::parse($lockedTx->transaction_date)->format('d/m/Y') . ']';
+                }
+
+                // Aturan alokasi kas fisik untuk Admin:
+                // Jika drawer: masuk ke laci kasir pembuat nota (created_by = $lockedTx->created_by, affects_drawer = 1)
+                // Jika owner / non-cash: dipegang Admin/Owner (created_by = Auth::id(), affects_drawer = 0)
+                $affectsDrawer = ($isCash && $cashDestination === 'drawer') ? 1 : 0;
+                $creatorId = ($isCash && $cashDestination === 'drawer' && $lockedTx->created_by)
+                    ? $lockedTx->created_by
+                    : Auth::id();
+
+                $incomeCat = \App\Models\ExpenseCategory::where('business_id', $lockedTx->business_id)
+                    ->where('type', 'income')
+                    ->first();
+                $categoryId = $incomeCat ? $incomeCat->id : 1;
+
+                $payable = (float) $lockedTx->effective_payable_amount;
+                $alreadyHasIncome = CashFlow::withoutGlobalScope('branch')
+                    ->where('business_id', $lockedTx->business_id)
+                    ->where('type', 'income')
+                    ->where(function ($q) use ($lockedTx) {
+                        $q->where('reference_id', (string) $lockedTx->id)
+                          ->orWhere('reference_id', 'TX-' . $lockedTx->id);
+                    })
+                    ->where(function ($q) {
+                        $q->whereNull('flow_type')
+                          ->orWhere('flow_type', '!=', 'customer_deposit');
+                    })
+                    ->exists();
+
+                if ($payable > 0 && !$alreadyHasIncome) {
+                    CashFlow::create([
+                        'business_id'    => $lockedTx->business_id,
+                        'branch_id'      => $lockedTx->branch_id,
+                        'type'           => 'income',
+                        'flow_type'      => 'debt_settlement',
+                        'reference_type' => 'transaction',
+                        'category_id'    => $categoryId,
+                        'payment_method' => $request->payment_method,
+                        'funding_source' => $affectsDrawer ? 'drawer' : 'owner',
+                        'affects_drawer' => $affectsDrawer,
+                        'amount'         => $payable,
+                        'description'    => $desc,
+                        'date'           => $settlementDate,
+                        'reference_id'   => $lockedTx->id,
+                        'created_by'     => $creatorId,
+                    ]);
+                }
+
+                if ($lockedTx->customer_id) {
+                    \App\Models\Customer::where('id', $lockedTx->customer_id)
+                        ->increment('total_purchases', $lockedTx->total_amount);
+                }
+
+                return null;
+            });
+
+            if ($errorMessage !== null) {
+                return back()->with('error', $errorMessage);
             }
 
-            // Tentukan tanggal buku pencatatan cash flow:
-            // Jika Cash, selalu masuk kas hari ini (koreksi lupa update dikunci)
-            $settlementDate = (!$isCash && $request->settlement_date_mode === 'nota_date')
-                ? Carbon::parse($transaction->transaction_date)->startOfDay()
-                : now();
-
-            $txUpdate = [
-                'payment_status' => 'paid',
-                'payment_method' => $request->payment_method
-            ];
-            if ($proofPath) {
-                $txUpdate['payment_proof'] = $proofPath;
-            }
-            $transaction->update($txUpdate);
-
-            if ($request->filled('settlement_notes')) {
-                $transaction->update([
-                    'notes' => ($transaction->notes ? $transaction->notes . ' | ' : '') . '[Pelunasan: ' . $request->settlement_notes . ']'
-                ]);
-            }
-
-            $desc = 'Pelunasan Transaksi Kasbon #' . str_pad($transaction->id, 6, '0', STR_PAD_LEFT);
-            if ($request->filled('settlement_notes')) {
-                $desc .= ' (' . $request->settlement_notes . ')';
-            }
-            if ($request->settlement_date_mode === 'nota_date') {
-                $desc .= ' [Koreksi Nota Tgl ' . Carbon::parse($transaction->transaction_date)->format('d/m/Y') . ']';
-            }
-
-            // Aturan alokasi kas fisik untuk Admin:
-            // Jika drawer: masuk ke laci kasir pembuat nota (created_by = $transaction->created_by, affects_drawer = 1)
-            // Jika owner / non-cash: dipegang Admin/Owner (created_by = Auth::id(), affects_drawer = 0)
-            $affectsDrawer = ($isCash && $cashDestination === 'drawer') ? 1 : 0;
-            $creatorId = ($isCash && $cashDestination === 'drawer' && $transaction->created_by)
-                ? $transaction->created_by
-                : Auth::id();
-
-            CashFlow::create([
-                'business_id'    => $transaction->business_id,
-                'branch_id'      => $transaction->branch_id,
-                'type'           => 'income',
-                'category_id'    => 1,
-                'payment_method' => $request->payment_method,
-                'funding_source' => $affectsDrawer ? 'drawer' : 'owner',
-                'affects_drawer' => $affectsDrawer,
-                'amount'         => $transaction->total_amount,
-                'description'    => $desc,
-                'date'           => $settlementDate,
-                'reference_id'   => $transaction->id,
-                'created_by'     => $creatorId,
-            ]);
-
-            \App\Support\BranchCache::flush($transaction->business_id);
+            \App\Support\BranchCache::flush($businessId);
 
             return back()->with('success', "Transaksi #{$transaction->id} berhasil dilunasi oleh Admin.");
         } catch (\Exception $e) {

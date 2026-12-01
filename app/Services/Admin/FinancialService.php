@@ -34,47 +34,318 @@ class FinancialService
     }
 
     /**
-     * Menghitung Saldo per Metode Pembayaran (Dinamis Sesuai Filter)
-     * [FIXED]: Menggunakan CashFlow income untuk kas masuk riil.
+     * Menghitung Saldo Uang Es per Metode Pembayaran & Jembatan Rekonsiliasi Laba vs Kas
+     * mengikuti rentang filter tanggal yang dipilih Admin.
+     *
+     * Aturan Bisnis Krusial:
+     * 1. Setoran akhir shift kasir (`cash_handover`) adalah perpindahan internal uang tunai dari
+     *    Laci Kasir ke Simpanan Cash Owner sebelum tutup buku — BUKAN pengeluaran usaha, sehingga
+     *    TIDAK memotong total saldo kartu Cash perusahaan (hanya memecah posisi: Laci vs Owner).
+     * 2. Pengeluaran Gaji dari Payroll (`salary_external`) menggunakan Uang Es yang disimpan Owner,
+     *    sehingga tetap memotong Laba Bersih dan memotong saldo metode pembayaran yang dipilih (Cash/Dana/Bank).
      */
-    private function calculatePaymentBalances(array $filters = []): array
-    {
-        $businessId = Auth::user()->business_id;
-
+    private function buildCashBalanceAndReconciliation(
+        int $businessId,
+        array $filters,
+        iterable $transactions,
+        float $totalIncome,
+        float $totalCogs,
+        float $totalExpense,
+        float $netProfit
+    ): array {
         $methods = PaymentMethod::where('business_id', $businessId)->active()->get();
+        $activeSlugs = $methods->pluck('slug')->map(fn ($s) => strtolower(trim((string) $s)))->all();
+
+        $cashFlowQuery = CashFlow::where('business_id', $businessId)
+            ->whereIn('type', ['income', 'expense'])
+            ->with(['category:id,name,is_cogs,category_type,type'])
+            ->select([
+                'id',
+                'business_id',
+                'branch_id',
+                'type',
+                'flow_type',
+                'category_id',
+                'is_cogs',
+                'payment_method',
+                'funding_source',
+                'affects_drawer',
+                'amount',
+                'reference_id',
+                'reference_type',
+                'description',
+                'date',
+            ]);
+
+        $this->applyDateFilters($cashFlowQuery, $filters, 'date');
+        $periodCashFlows = $cashFlowQuery->get();
+
+        // Kumpulkan ID transaksi penjualan selesai pada periode ini & pemakaian saldo deposit
+        $periodCompletedTxIds = [];
+        $expectedByPeriodTxId = [];
+        $collectedByPeriodTxId = [];
+        $depositUsedOnSales = 0.0;
+        foreach ($transactions as $tx) {
+            $txKey = (string) $tx->id;
+            $txTotal = (float) $tx->total_amount;
+            $txDepositUsed = min($txTotal, max(0.0, (float) ($tx->deposit_used ?? 0)));
+            $periodCompletedTxIds[$txKey] = true;
+            $expectedByPeriodTxId[$txKey] = max(0.0, round($txTotal - $txDepositUsed, 2));
+            $collectedByPeriodTxId[$txKey] = 0.0;
+            $depositUsedOnSales += $txDepositUsed;
+        }
+
+        // Cek status transaksi untuk referensi di luar transaksi completed periode ini (mis. voided atau bulan lalu)
+        $externalRefIds = [];
+        foreach ($periodCashFlows as $flow) {
+            if ($flow->type !== 'income' || $flow->flow_type === 'customer_deposit') {
+                continue;
+            }
+            $refId = trim((string) ($flow->reference_id ?? ''));
+            if ($refId !== '' && ctype_digit($refId) && !isset($periodCompletedTxIds[$refId])) {
+                $externalRefIds[(int) $refId] = (int) $refId;
+            }
+        }
+
+        $externalTxStatuses = [];
+        if (!empty($externalRefIds)) {
+            $externalTxStatuses = Transaction::withoutGlobalScopes()
+                ->where('business_id', $businessId)
+                ->whereIn('id', array_values($externalRefIds))
+                ->pluck('status', 'id')
+                ->all();
+        }
+
+        // Inisialisasi akumulator per metode pembayaran
+        $methodBuckets = [];
+        foreach ($methods as $method) {
+            $slug = strtolower(trim((string) $method->slug));
+            $methodBuckets[$slug] = [
+                'name'   => $method->name,
+                'slug'   => $method->slug,
+                'income' => 0.0,
+                'expense'=> 0.0,
+            ];
+        }
+        $otherBucket = [
+            'name'    => 'Metode Lainnya',
+            'slug'    => 'other',
+            'income'  => 0.0,
+            'expense' => 0.0,
+        ];
+
+        $resolveSlug = function (?string $rawMethod) use ($activeSlugs): string {
+            $pm = strtolower(trim((string) ($rawMethod ?: 'cash')));
+            if (in_array($pm, $activeSlugs, true)) {
+                return $pm;
+            }
+            if (
+                (str_contains($pm, 'transfer') || in_array($pm, ['bca', 'bri', 'mandiri', 'bni', 'bank'], true))
+                && in_array('transfer-bank', $activeSlugs, true)
+            ) {
+                return 'transfer-bank';
+            }
+            if ($pm === 'tunai' && in_array('cash', $activeSlugs, true)) {
+                return 'cash';
+            }
+            return '__other__';
+        };
+
+        $useCashflowIsCogs = (bool) config('accounting.use_cashflow_is_cogs', false);
+
+        $totalCashIn = 0.0;
+        $allRealCashOutTotal = 0.0;
+        $cashHandoverTotal = 0.0;
+        $cashDrawerIn = 0.0;
+        $cashDrawerOutWithHandover = 0.0;
+
+        $customerDepositIn = 0.0;
+        $priorOrCrossBranchSettlement = 0.0;
+        $voidedSalesIncome = 0.0;
+        $otherNonPnlIncome = 0.0;
+
+        $cashRefundOut = 0.0;
+        $depositRefundOut = 0.0;
+        $stockPurchaseOut = 0.0;
+        $salaryExpenseTotal = 0.0;
+
+        foreach ($periodCashFlows as $flow) {
+            $amount = (float) ($flow->amount ?? 0.0);
+            if ($amount <= 0) {
+                continue;
+            }
+
+            $targetSlug = $resolveSlug($flow->payment_method);
+            $affectsDrawer = (bool) ($flow->affects_drawer ?? false);
+
+            if ($flow->type === 'income') {
+                $totalCashIn += $amount;
+
+                if ($targetSlug === '__other__') {
+                    $otherBucket['income'] += $amount;
+                } else {
+                    $methodBuckets[$targetSlug]['income'] += $amount;
+                }
+
+                if ($targetSlug === 'cash' && $affectsDrawer) {
+                    $cashDrawerIn += $amount;
+                }
+
+                if ($flow->flow_type === 'customer_deposit') {
+                    $customerDepositIn += $amount;
+                    continue;
+                }
+
+                $refId = trim((string) ($flow->reference_id ?? ''));
+                $isTxRef = $refId !== '' && in_array($flow->reference_type, [null, '', 'transaction', Transaction::class], true);
+
+                if ($isTxRef && isset($periodCompletedTxIds[$refId])) {
+                    $collectedByPeriodTxId[$refId] += $amount;
+                } elseif ($isTxRef && ctype_digit($refId) && (($externalTxStatuses[(int) $refId] ?? null) === 'cancelled')) {
+                    $voidedSalesIncome += $amount;
+                } elseif (
+                    $flow->flow_type === 'debt_settlement'
+                    || ($flow->flow_type === null && stripos((string) ($flow->description ?? ''), 'Pelunasan') !== false)
+                ) {
+                    $priorOrCrossBranchSettlement += $amount;
+                } else {
+                    $otherNonPnlIncome += $amount;
+                }
+            } elseif ($flow->type === 'expense') {
+                if ($targetSlug === 'cash' && $affectsDrawer) {
+                    $cashDrawerOutWithHandover += $amount;
+                }
+
+                // Setoran kasir akhir shift ke Owner TIDAK memotong total Cash Uang Es
+                if ($flow->flow_type === 'cash_handover') {
+                    $cashHandoverTotal += $amount;
+                    continue;
+                }
+
+                $allRealCashOutTotal += $amount;
+
+                if ($targetSlug === '__other__') {
+                    $otherBucket['expense'] += $amount;
+                } else {
+                    $methodBuckets[$targetSlug]['expense'] += $amount;
+                }
+
+                if ($flow->flow_type === 'salary_external') {
+                    $salaryExpenseTotal += $amount;
+                }
+
+                if ($flow->flow_type === 'cash_refund') {
+                    $cashRefundOut += $amount;
+                } elseif ($flow->flow_type === 'deposit_refund') {
+                    $depositRefundOut += $amount;
+                } elseif (
+                    $flow->flow_type === 'stock_purchase'
+                    || (int) (optional($flow->category)->is_cogs ?? 0) === 1
+                    || ($useCashflowIsCogs && (int) ($flow->is_cogs ?? 0) === 1)
+                ) {
+                    $stockPurchaseOut += $amount;
+                }
+            }
+        }
+
+        $cashDrawerNet = round($cashDrawerIn - $cashDrawerOutWithHandover, 2);
 
         $balanceData = [];
-
-        foreach ($methods as $method) {
-            // PERBAIKAN: Ambil uang masuk riil langsung dari tabel cash_flow
-            $incomeQuery = CashFlow::where('business_id', $businessId)
-                ->where('type', 'income')
-                ->where('payment_method', $method->slug);
-
-            $this->applyDateFilters($incomeQuery, $filters, 'date');
-            $income = $incomeQuery->sum('amount');
-
-            // Pengeluaran tetap mengambil dari tabel cash_flow
-            $expenseQuery = CashFlow::where('business_id', $businessId)
-                ->where('type', 'expense')
-                ->where('payment_method', $method->slug);
-
-            $this->applyDateFilters($expenseQuery, $filters, 'date');
-            $expense = $expenseQuery->sum('amount');
+        foreach ($methodBuckets as $slug => $bucket) {
+            $netBal = round($bucket['income'] - $bucket['expense'], 2);
+            $isCash = ($slug === 'cash');
 
             $balanceData[] = [
-                'name'    => $method->name,
-                'slug'    => $method->slug,
-                'balance' => $income - $expense,
+                'name'               => $bucket['name'],
+                'slug'               => $bucket['slug'],
+                'income'             => round($bucket['income'], 2),
+                'expense'            => round($bucket['expense'], 2),
+                'balance'            => $netBal,
+                'handover_to_owner'  => $isCash ? round($cashHandoverTotal, 2) : 0.0,
+                'drawer_balance'     => $isCash ? $cashDrawerNet : null,
+                'owner_held_balance' => $isCash ? round($netBal - $cashDrawerNet, 2) : null,
             ];
         }
 
-        return $balanceData;
+        if ($otherBucket['income'] > 0 || $otherBucket['expense'] > 0) {
+            $balanceData[] = [
+                'name'               => $otherBucket['name'],
+                'slug'               => $otherBucket['slug'],
+                'income'             => round($otherBucket['income'], 2),
+                'expense'            => round($otherBucket['expense'], 2),
+                'balance'            => round($otherBucket['income'] - $otherBucket['expense'], 2),
+                'handover_to_owner'  => 0.0,
+                'drawer_balance'     => null,
+                'owner_held_balance' => null,
+            ];
+        }
+
+        $totalNetCashFlow = round($totalCashIn - $allRealCashOutTotal, 2);
+        $uncollectedPeriodSales = 0.0;
+        $overcollectedPeriodSales = 0.0;
+        foreach ($expectedByPeriodTxId as $txKey => $expected) {
+            $collected = round($collectedByPeriodTxId[$txKey] ?? 0.0, 2);
+            if ($expected > $collected + 0.001) {
+                $uncollectedPeriodSales += ($expected - $collected);
+            } elseif ($collected > $expected + 0.001) {
+                $overcollectedPeriodSales += ($collected - $expected);
+            }
+        }
+        $uncollectedPeriodSales = round($uncollectedPeriodSales, 2);
+        $overcollectedPeriodSales = round($overcollectedPeriodSales, 2);
+        $customerDepositNet = round($customerDepositIn - $depositRefundOut, 2);
+        $nonOperatingExpenseOut = round(
+            $allRealCashOutTotal - ($cashRefundOut + $depositRefundOut + $stockPurchaseOut + $totalExpense),
+            2
+        );
+        $netVoidAndOtherCashAdjustment = round(($voidedSalesIncome + $otherNonPnlIncome) - $cashRefundOut, 2);
+
+        $reconciledCashTotal = round(
+            $netProfit
+            - $uncollectedPeriodSales
+            + $overcollectedPeriodSales
+            - $depositUsedOnSales
+            + $priorOrCrossBranchSettlement
+            + $customerDepositNet
+            + $totalCogs
+            - $stockPurchaseOut
+            - $nonOperatingExpenseOut
+            + $netVoidAndOtherCashAdjustment,
+            2
+        );
+
+        $reconciliation = [
+            'net_profit'                       => round($netProfit, 2),
+            'total_payment_balances'           => $totalNetCashFlow,
+            'difference_profit_vs_cash'        => round($totalNetCashFlow - $netProfit, 2),
+            'uncollected_period_sales'         => $uncollectedPeriodSales,
+            'overcollected_period_sales'       => $overcollectedPeriodSales,
+            'deposit_used_on_sales'            => round($depositUsedOnSales, 2),
+            'prior_or_cross_branch_settlement' => round($priorOrCrossBranchSettlement, 2),
+            'customer_deposit_in'              => round($customerDepositIn, 2),
+            'deposit_refund_out'               => round($depositRefundOut, 2),
+            'customer_deposit_net'             => $customerDepositNet,
+            'accrual_cogs_added_back'          => round($totalCogs, 2),
+            'stock_purchase_cash_out'          => round($stockPurchaseOut, 2),
+            'net_inventory_cash_impact'        => round($totalCogs - $stockPurchaseOut, 2),
+            'non_operating_expense_out'        => $nonOperatingExpenseOut,
+            'net_void_and_other_adjustment'    => $netVoidAndOtherCashAdjustment,
+            'cash_handover_to_owner'           => round($cashHandoverTotal, 2),
+            'salary_expense_total'             => round($salaryExpenseTotal, 2),
+            'reconciled_cash_total'            => $reconciledCashTotal,
+            'is_balanced'                      => abs($reconciledCashTotal - $totalNetCashFlow) < 1.0,
+        ];
+
+        return [
+            'balances'       => $balanceData,
+            'reconciliation' => $reconciliation,
+        ];
     }
 
     /**
      * Laporan keuangan — VERSI DENGAN PAGINATION.
-     * [FIXED]: HPP dihitung dari transaksi, Laba Kotor = Revenue - COGS.
+     * [FIXED]: HPP dihitung dari transaksi, Laba Kotor = Revenue - COGS,
+     * serta menyertakan rekonsiliasi transparan antara Laba Bersih vs Uang Es per metode pembayaran.
      */
     public function getFinancialReport(array $filters, int $perPage = 15): array
     {
@@ -90,14 +361,14 @@ class FinancialService
         $transactions = $transactionsQuery->get();
 
         $cogsResult = CogsCalculator::calculateForTransactions($transactions);
-        $totalIncome = $cogsResult['total_income'];
-        $totalCogs = $cogsResult['total_cogs'];
-        $totalGrossProfit = $cogsResult['total_gross_profit'];
+        $totalIncome = (float) $cogsResult['total_income'];
+        $totalCogs = (float) $cogsResult['total_cogs'];
+        $totalGrossProfit = (float) $cogsResult['total_gross_profit'];
 
         // Beban Operasional — SUM langsung di database (Murni Expense, is_cogs = 0)
         $expenseQuery = $this->basePureExpenseQuery($businessId);
         $this->applyDateFilters($expenseQuery, $filters, 'date');
-        $totalExpense = $expenseQuery->sum('amount');
+        $totalExpense = (float) $expenseQuery->sum('amount');
 
         $netProfit = $totalGrossProfit - $totalExpense;
 
@@ -107,12 +378,21 @@ class FinancialService
         $ownerExpensesTotal = (float) $ownerExpenseQuery->sum('amount');
         $holdingNetProfit = $netProfit - $ownerExpensesTotal;
 
-        $balances = $this->calculatePaymentBalances($filters);
+        $cashAnalysis = $this->buildCashBalanceAndReconciliation(
+            $businessId,
+            $filters,
+            $transactions,
+            $totalIncome,
+            $totalCogs,
+            $totalExpense,
+            $netProfit
+        );
 
-        // Data untuk TABEL rincian arus kas — dipaginate
+        // Data untuk TABEL rincian arus kas — dipaginate dengan urutan deterministik
         $cashFlowListQuery = CashFlow::where('business_id', $businessId)->with('category');
         $this->applyDateFilters($cashFlowListQuery, $filters, 'date');
-        $cashFlows = $cashFlowListQuery->latest('date')
+        $cashFlows = $cashFlowListQuery->orderByDesc('date')
+            ->orderByDesc('id')
             ->paginate($perPage)
             ->withQueryString();
 
@@ -126,7 +406,8 @@ class FinancialService
             'net_profit'           => $netProfit,
             'owner_expenses_total' => $ownerExpensesTotal,
             'holding_net_profit'   => $holdingNetProfit,
-            'balances'             => $balances,
+            'balances'             => $cashAnalysis['balances'],
+            'reconciliation'       => $cashAnalysis['reconciliation'],
             'filters'              => $filters,
             'missing_cogs_count'   => $cogsResult['missing_cogs_count'],
             'missing_cogs_revenue' => $cogsResult['missing_cogs_revenue'],
@@ -135,7 +416,7 @@ class FinancialService
 
     /**
      * Versi khusus untuk export PDF — ambil SEMUA data arus kas tanpa pagination.
-     * [FIXED]: Sinkronisasi rumus Laba Kotor & HPP dengan fungsi laporan utama via CogsCalculator.
+     * [FIXED]: Sinkronisasi 100% rumus Laba Kotor, Beban Operasional, Saldo Uang Es & Rekonsiliasi dengan laporan utama.
      */
     public function getFinancialReportForExport(array $filters): array
     {
@@ -150,30 +431,13 @@ class FinancialService
         $transactions = $transactionsQuery->get();
 
         $cogsResult = CogsCalculator::calculateForTransactions($transactions);
-        $totalIncome = $cogsResult['total_income'];
-        $totalCogs = $cogsResult['total_cogs'];
-        $totalGrossProfit = $cogsResult['total_gross_profit'];
+        $totalIncome = (float) $cogsResult['total_income'];
+        $totalCogs = (float) $cogsResult['total_cogs'];
+        $totalGrossProfit = (float) $cogsResult['total_gross_profit'];
 
-        $cashFlowQuery = CashFlow::where('business_id', $businessId)->with('category');
-        $this->applyDateFilters($cashFlowQuery, $filters, 'date');
-        $cashFlows = $cashFlowQuery->latest('date')->get();
-
-        // Total beban operasional murni (is_cogs = 0 & category_type = Operasional)
-        $useCashflowIsCogs = (bool) config('accounting.use_cashflow_is_cogs', false);
-        $totalExpense = $cashFlows->filter(function ($flow) use ($useCashflowIsCogs) {
-            if ($flow->type !== 'expense') {
-                return false;
-            }
-            if (in_array($flow->flow_type, ['cash_handover', 'cash_refund', 'stock_purchase', 'deposit_refund'])) {
-                return false;
-            }
-            if ($useCashflowIsCogs && (int) ($flow->is_cogs ?? 0) !== 0) {
-                return false;
-            }
-            return $flow->category 
-                && (int) $flow->category->is_cogs === 0 
-                && ($flow->category->category_type ?? 'Operasional') === 'Operasional';
-        })->sum('amount');
+        $expenseQuery = $this->basePureExpenseQuery($businessId);
+        $this->applyDateFilters($expenseQuery, $filters, 'date');
+        $totalExpense = (float) $expenseQuery->sum('amount');
 
         $netProfit = $totalGrossProfit - $totalExpense;
 
@@ -183,7 +447,19 @@ class FinancialService
         $ownerExpensesTotal = (float) $ownerExpenseQuery->sum('amount');
         $holdingNetProfit = $netProfit - $ownerExpensesTotal;
 
-        $balances = $this->calculatePaymentBalances($filters);
+        $cashAnalysis = $this->buildCashBalanceAndReconciliation(
+            $businessId,
+            $filters,
+            $transactions,
+            $totalIncome,
+            $totalCogs,
+            $totalExpense,
+            $netProfit
+        );
+
+        $cashFlowQuery = CashFlow::where('business_id', $businessId)->with('category');
+        $this->applyDateFilters($cashFlowQuery, $filters, 'date');
+        $cashFlows = $cashFlowQuery->orderByDesc('date')->orderByDesc('id')->get();
 
         return [
             'transactions'         => $transactions,
@@ -195,7 +471,8 @@ class FinancialService
             'net_profit'           => $netProfit,
             'owner_expenses_total' => $ownerExpensesTotal,
             'holding_net_profit'   => $holdingNetProfit,
-            'balances'             => $balances,
+            'balances'             => $cashAnalysis['balances'],
+            'reconciliation'       => $cashAnalysis['reconciliation'],
             'filters'              => $filters,
             'missing_cogs_count'   => $cogsResult['missing_cogs_count'],
             'missing_cogs_revenue' => $cogsResult['missing_cogs_revenue'],
@@ -209,12 +486,7 @@ class FinancialService
     {
         $businessId = Auth::user()->business_id;
 
-        $totalIncome = Transaction::where('business_id', $businessId)
-            ->where('type', 'sale')
-            ->where('status', 'completed')
-            ->sum('total_amount');
-
-        $totalExpense = $this->basePureExpenseQuery($businessId)->sum('amount');
+        $totalExpense = (float) $this->basePureExpenseQuery($businessId)->sum('amount');
 
         // Ambil transaksi penjualan untuk kalkulasi terstandarisasi CogsCalculator
         $transactions = Transaction::where('business_id', $businessId)
@@ -224,14 +496,21 @@ class FinancialService
             ->get();
 
         $cogsResult = CogsCalculator::calculateForTransactions($transactions);
-        $grossProfit = $cogsResult['total_gross_profit'];
-        $totalIncome = $cogsResult['total_income'];
+        $grossProfit = (float) $cogsResult['total_gross_profit'];
+        $totalIncome = (float) $cogsResult['total_income'];
 
         $netProfit = $grossProfit - $totalExpense;
 
-        // Hitung Saldo Realtime (CashFlow Income - CashFlow Expense)
-        $totalCashIn = CashFlow::where('business_id', $businessId)->where('type', 'income')->sum('amount');
-        $totalCashOut = CashFlow::where('business_id', $businessId)->where('type', 'expense')->sum('amount');
+        // Hitung Saldo Arus Kas Bersih (mengecualikan setoran internal cash_handover agar tidak terpotong ganda)
+        $totalCashIn = (float) CashFlow::where('business_id', $businessId)
+            ->where('type', 'income')
+            ->sum('amount');
+        $totalCashOut = (float) CashFlow::where('business_id', $businessId)
+            ->where('type', 'expense')
+            ->where(function ($q) {
+                $q->whereNull('flow_type')->orWhere('flow_type', '!=', 'cash_handover');
+            })
+            ->sum('amount');
         $netCashFlow = $totalCashIn - $totalCashOut;
 
         return [
@@ -797,11 +1076,16 @@ class FinancialService
             $fundingSource = $data['funding_source'] ?? 'owner';
         }
         $affectsDrawer = ($fundingSource === 'drawer');
+        $flowType = ($isSalary && $fundingSource === 'external')
+            ? 'salary_external'
+            : ((bool) $category->is_cogs ? 'stock_purchase' : 'expense');
 
         $expensePayload = [
             'business_id'    => $businessId,
             'type'           => 'expense',
+            'flow_type'      => $flowType,
             'category_id'    => $category->id,
+            'is_cogs'        => (bool) $category->is_cogs,
             'amount'         => $data['amount'],
             'payment_method' => $data['payment_method'],
             'funding_source' => $fundingSource,
@@ -851,6 +1135,7 @@ class FinancialService
 
         $updateData = [
             'category_id'    => $category->id,
+            'is_cogs'        => (bool) $category->is_cogs,
             'amount'         => $data['amount'],
             'payment_method' => $data['payment_method'],
             'description'    => $data['description'],
@@ -865,6 +1150,13 @@ class FinancialService
         } elseif ($isSalary) {
             $updateData['funding_source'] = 'external';
             $updateData['affects_drawer'] = false;
+        }
+
+        $effectiveFundingSource = $updateData['funding_source'] ?? $expense->funding_source;
+        if (in_array($expense->flow_type, ['expense', 'stock_purchase', 'salary_external', null], true)) {
+            $updateData['flow_type'] = ($isSalary && $effectiveFundingSource === 'external')
+                ? 'salary_external'
+                : ((bool) $category->is_cogs ? 'stock_purchase' : 'expense');
         }
 
         if (!empty($data['receipt_image'])) {
@@ -921,6 +1213,18 @@ class FinancialService
                 'category_type' => $categoryType,
                 'is_cogs'       => $isCogs,
             ]);
+
+            CashFlow::withoutGlobalScope('branch')
+                ->where('business_id', $businessId)
+                ->where('category_id', $existing->id)
+                ->where('type', 'expense')
+                ->whereIn('flow_type', ['expense', 'stock_purchase'])
+                ->update([
+                    'is_cogs'   => (bool) $isCogs,
+                    'flow_type' => $isCogs ? 'stock_purchase' : 'expense',
+                ]);
+
+            BranchCache::flush($businessId);
         }
     }
 
@@ -1040,6 +1344,10 @@ class FinancialService
             $startDate = Carbon::parse($filters['start_date'])->startOfDay();
             $endDate = Carbon::parse($filters['end_date'])->endOfDay();
             $query->whereBetween($dateColumn, [$startDate, $endDate]);
+        } elseif (!empty($filters['start_date'])) {
+            $query->where($dateColumn, '>=', Carbon::parse($filters['start_date'])->startOfDay());
+        } elseif (!empty($filters['end_date'])) {
+            $query->where($dateColumn, '<=', Carbon::parse($filters['end_date'])->endOfDay());
         }
     }
 }

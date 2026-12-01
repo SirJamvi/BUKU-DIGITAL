@@ -312,31 +312,60 @@ class PosApiController extends Controller
         try {
             DB::beginTransaction();
 
-            $transactions = Transaction::whereIn('id', $request->transaction_ids)->get();
+            $transactions = Transaction::whereIn('id', $request->transaction_ids)
+                ->lockForUpdate()
+                ->get();
             $userId = $user->id;
+            $incomeCat = \App\Models\ExpenseCategory::where('business_id', $user->business_id)
+                ->where('type', 'income')
+                ->first();
+            $categoryId = $incomeCat ? $incomeCat->id : 1;
 
             foreach ($transactions as $transaction) {
                 $isKasbon = strtolower($request->payment_method) === 'kasbon';
+                $wasAlreadyPaid = ($transaction->payment_status === 'paid');
+                $methodSlug = \Illuminate\Support\Str::slug($request->payment_method);
+                $isCash = ($methodSlug === 'cash');
 
                 $transaction->update([
-                    'payment_method' => $request->payment_method,
+                    'payment_method' => $methodSlug,
                     'payment_status' => $isKasbon ? 'pending' : 'paid',
                     'order_status' => 'delivered'
                 ]);
 
-                if (!$isKasbon) {
-                    CashFlow::create([
-                        'business_id'    => $transaction->business_id,
-                        'branch_id'      => $transaction->branch_id,
-                        'type'           => 'income',
-                        'category_id'    => 1,
-                        'payment_method' => $request->payment_method,
-                        'amount'         => $transaction->total_amount,
-                        'description'    => 'Pembayaran pesanan diantar #' . str_pad($transaction->id, 6, '0', STR_PAD_LEFT),
-                        'date'           => now(),
-                        'reference_id'   => $transaction->id,
-                        'created_by'     => $userId,
-                    ]);
+                if (!$isKasbon && !$wasAlreadyPaid) {
+                    $payable = (float) $transaction->effective_payable_amount;
+                    $alreadyHasIncome = CashFlow::withoutGlobalScope('branch')
+                        ->where('business_id', $transaction->business_id)
+                        ->where('type', 'income')
+                        ->where(function ($q) use ($transaction) {
+                            $q->where('reference_id', (string) $transaction->id)
+                              ->orWhere('reference_id', 'TX-' . $transaction->id);
+                        })
+                        ->where(function ($q) {
+                            $q->whereNull('flow_type')
+                              ->orWhere('flow_type', '!=', 'customer_deposit');
+                        })
+                        ->exists();
+
+                    if ($payable > 0 && !$alreadyHasIncome) {
+                        CashFlow::create([
+                            'business_id'    => $transaction->business_id,
+                            'branch_id'      => $transaction->branch_id,
+                            'type'           => 'income',
+                            'flow_type'      => 'debt_settlement',
+                            'reference_type' => 'transaction',
+                            'category_id'    => $categoryId,
+                            'payment_method' => $methodSlug,
+                            'funding_source' => $isCash ? 'drawer' : 'owner',
+                            'affects_drawer' => $isCash ? 1 : 0,
+                            'amount'         => $payable,
+                            'description'    => 'Pembayaran pesanan diantar #' . str_pad($transaction->id, 6, '0', STR_PAD_LEFT),
+                            'date'           => now(),
+                            'reference_id'   => $transaction->id,
+                            'created_by'     => $userId,
+                        ]);
+                    }
 
                     if ($transaction->customer_id) {
                         $transaction->customer()->increment('total_purchases', $transaction->total_amount);

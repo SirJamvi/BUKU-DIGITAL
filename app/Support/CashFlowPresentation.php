@@ -23,9 +23,9 @@ class CashFlowPresentation
                                     ? "Pengeluaran ({$categoryType})" 
                                     : 'Beban Operasional',
             'stock_purchase'   => 'Pembelian Stok (HPP)',
-            'cash_handover'    => 'Setoran ke Owner/Bank',
+            'cash_handover'    => 'Setoran Shift ke Owner',
             'cash_refund'      => 'Refund / Void Nota',
-            'salary_external'  => 'Gaji Karyawan (Uang Bos)',
+            'salary_external'  => 'Gaji Karyawan (Payroll)',
             default            => ucfirst(str_replace('_', ' ', $flowType ?: 'Pengeluaran')),
         };
     }
@@ -80,11 +80,11 @@ class CashFlowPresentation
         $type = self::resolveType($item);
 
         if ($source === 'owner') {
-            return 'Rekening Owner (Non-Laci)';
+            return 'Kas/Rekening Owner (Non-Laci)';
         }
 
         if ($source === 'external') {
-            return 'Uang Bos / Eksternal (Non-Laci)';
+            return 'Kas Simpanan Owner (Non-Laci)';
         }
 
         if ($source === 'drawer' || $isDrawer) {

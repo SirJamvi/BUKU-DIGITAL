@@ -158,32 +158,84 @@
     </div>
 
     {{-- ========================================== --}}
-    {{-- SECTION 2: SALDO REALTIME --}}
+    {{-- SECTION 2: UANG ES BERSIH PER METODE (SESUAI FILTER) --}}
     {{-- ========================================== --}}
+    @php
+        $recon = $reportData['reconciliation'] ?? null;
+        $hasDateFilter = !empty($reportData['filters']['start_date']) || !empty($reportData['filters']['end_date']);
+        $periodBadgeText = $hasDateFilter
+            ? (($reportData['filters']['start_date'] ?? 'Awal') . ' s/d ' . ($reportData['filters']['end_date'] ?? 'Sekarang'))
+            : 'Semua Waktu';
+        $totalMoneyBalance = $recon['total_payment_balances'] ?? collect($reportData['balances'] ?? [])->sum('balance');
+    @endphp
+
     <div class="mt-5 mb-4">
-        <h5 class="mb-3 border-bottom pb-2">
-            <i class="fas fa-wallet me-2"></i>Saldo Kas & Rekening (Realtime Akumulasi)
-        </h5>
+        <div class="d-flex flex-wrap justify-content-between align-items-center border-bottom pb-2 mb-3 gap-2">
+            <div>
+                <h5 class="mb-0">
+                    <i class="fas fa-wallet me-2 text-primary"></i>Uang Es Bersih per Metode Pembayaran
+                </h5>
+                <small class="text-muted">
+                    Selisih uang masuk dikurangi pengeluaran riil pada periode filter ({{ $periodBadgeText }})
+                </small>
+            </div>
+            <div class="bg-light border rounded px-3 py-2 text-end">
+                <span class="text-muted small d-block">Total Gabungan Uang Es (Cash + Dana + Bank)</span>
+                <span class="fw-bold fs-5 {{ $totalMoneyBalance >= 0 ? 'text-dark' : 'text-danger' }}">
+                    Rp {{ number_format($totalMoneyBalance, 0, ',', '.') }}
+                </span>
+            </div>
+        </div>
+
         <div class="row g-3">
             @if(isset($reportData['balances']) && count($reportData['balances']) > 0)
             @foreach($reportData['balances'] as $balance)
             <div class="col-md-4">
                 <div class="card h-100 border-start border-4 
                                 {{ $balance['slug'] == 'cash' ? 'border-success' : ($balance['slug'] == 'dana' ? 'border-primary' : 'border-info') }} shadow-sm">
-                    <div class="card-body d-flex align-items-center justify-content-between">
-                        <div>
-                            <h6 class="text-muted mb-1">{{ $balance['name'] }}</h6>
-                            <h4 class="fw-bold mb-0">Rp {{ number_format($balance['balance'], 0, ',', '.') }}</h4>
+                    <div class="card-body">
+                        <div class="d-flex align-items-start justify-content-between">
+                            <div>
+                                <h6 class="text-muted mb-1">{{ $balance['name'] }}</h6>
+                                <h4 class="fw-bold mb-1 {{ ($balance['balance'] ?? 0) < 0 ? 'text-danger' : '' }}">
+                                    Rp {{ number_format($balance['balance'], 0, ',', '.') }}
+                                </h4>
+                            </div>
+                            <div class="fs-2 opacity-25">
+                                @if($balance['slug'] == 'cash')
+                                <i class="fas fa-money-bill-wave text-success"></i>
+                                @elseif($balance['slug'] == 'dana')
+                                <i class="fas fa-wallet text-primary"></i>
+                                @else
+                                <i class="fas fa-university text-info"></i>
+                                @endif
+                            </div>
                         </div>
-                        <div class="fs-1 opacity-25">
-                            @if($balance['slug'] == 'cash')
-                            <i class="fas fa-money-bill-wave text-success"></i>
-                            @elseif($balance['slug'] == 'dana')
-                            <i class="fas fa-wallet text-primary"></i>
-                            @else
-                            <i class="fas fa-university text-info"></i>
+
+                        @if(isset($balance['income']) && isset($balance['expense']))
+                        <div class="d-flex justify-content-between small text-muted border-top pt-2 mt-2">
+                            <span>Masuk: <strong class="text-success">+Rp {{ number_format($balance['income'], 0, ',', '.') }}</strong></span>
+                            <span>Keluar: <strong class="text-danger">-Rp {{ number_format($balance['expense'], 0, ',', '.') }}</strong></span>
+                        </div>
+                        @endif
+
+                        @if($balance['slug'] === 'cash' && isset($balance['drawer_balance']) && isset($balance['owner_held_balance']))
+                        <div class="bg-light rounded p-2 mt-2 small border">
+                            <div class="d-flex justify-content-between mb-1">
+                                <span class="text-muted"><i class="fas fa-cash-register me-1"></i>Mutasi di Laci Kasir:</span>
+                                <span class="fw-semibold">Rp {{ number_format($balance['drawer_balance'], 0, ',', '.') }}</span>
+                            </div>
+                            <div class="d-flex justify-content-between">
+                                <span class="text-muted"><i class="fas fa-user-shield me-1"></i>Disimpan Owner (Pra-Tutup Buku):</span>
+                                <span class="fw-semibold text-success">Rp {{ number_format($balance['owner_held_balance'], 0, ',', '.') }}</span>
+                            </div>
+                            @if(($balance['handover_to_owner'] ?? 0) > 0)
+                            <div class="text-muted mt-1 pt-1 border-top" style="font-size: 0.72rem;">
+                                <i class="fas fa-exchange-alt me-1"></i>Setoran akhir shift diterima Owner: Rp {{ number_format($balance['handover_to_owner'], 0, ',', '.') }}
+                            </div>
                             @endif
                         </div>
+                        @endif
                     </div>
                 </div>
             </div>
@@ -196,13 +248,193 @@
         </div>
     </div>
 
+    {{-- ========================================== --}}
+    {{-- SECTION 2B: JEMBATAN REKONSILIASI LABA VS KAS --}}
+    {{-- ========================================== --}}
+    @if($recon)
+    <div class="card border shadow-sm mb-4">
+        <div class="card-body">
+            <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+                <div>
+                    <h6 class="fw-bold mb-1">
+                        <i class="fas fa-balance-scale text-primary me-2"></i>Penjelasan Selisih: Laba Bersih Operasional vs Total Uang Es
+                    </h6>
+                    <small class="text-muted">
+                        Menjabarkan kenapa angka <strong>Laba Bersih Operasional Cabang</strong> berbeda dengan jumlah <strong>Cash + Dana + Transfer Bank</strong>
+                    </small>
+                </div>
+                @if($recon['is_balanced'])
+                <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 px-3 py-2">
+                    <i class="fas fa-check-circle me-1"></i>Rekonsiliasi Klop 100%
+                </span>
+                @endif
+            </div>
+
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <tbody>
+                        <tr class="table-light">
+                            <td>
+                                <strong>Laba Bersih Operasional Cabang</strong>
+                                <small class="text-muted d-block">Keuntungan ekonomi dari seluruh nota selesai dikurangi HPP barang terjual & beban operasional</small>
+                            </td>
+                            <td class="text-end fw-bold fs-6" style="width: 220px;">
+                                Rp {{ number_format($recon['net_profit'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+
+                        @if(($recon['uncollected_period_sales'] ?? 0) >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-danger fw-semibold">(-) Nota Kasbon / Pengiriman Periode Ini yang Belum Cair</span>
+                                <small class="text-muted d-block">Sudah dihitung di Laba Bersih, tetapi uangnya belum masuk ke Cash/Dana/Bank pada periode ini</small>
+                            </td>
+                            <td class="text-end fw-semibold text-danger">
+                                - Rp {{ number_format($recon['uncollected_period_sales'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if(($recon['overcollected_period_sales'] ?? 0) >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-warning fw-semibold">(+) Kelebihan / Duplikasi Pencatatan Kas Masuk Nota Periode Ini</span>
+                                <small class="text-muted d-block">Kas masuk tercatat lebih besar daripada nilai tagihan nota (perlu audit duplikasi pelunasan / edit nota)</small>
+                            </td>
+                            <td class="text-end fw-semibold text-warning">
+                                + Rp {{ number_format($recon['overcollected_period_sales'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if($recon['deposit_used_on_sales'] >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-danger fw-semibold">(-) Penjualan yang Memotong Saldo Deposit Pelanggan</span>
+                                <small class="text-muted d-block">Masuk ke Omset & Laba periode ini, tetapi uangnya sudah diterima saat pelanggan top-up deposit</small>
+                            </td>
+                            <td class="text-end fw-semibold text-danger">
+                                - Rp {{ number_format($recon['deposit_used_on_sales'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if($recon['prior_or_cross_branch_settlement'] >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-success fw-semibold">(+) Pelunasan Kasbon dari Nota Periode Sebelumnya / Lintas Cabang</span>
+                                <small class="text-muted d-block">Uangnya baru masuk ke Cash/Dana/Bank pada periode ini (labanya sudah dihitung saat nota dibuat)</small>
+                            </td>
+                            <td class="text-end fw-semibold text-success">
+                                + Rp {{ number_format($recon['prior_or_cross_branch_settlement'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if(abs($recon['customer_deposit_net']) >= 1)
+                        <tr>
+                            <td>
+                                <span class="{{ $recon['customer_deposit_net'] >= 0 ? 'text-success' : 'text-danger' }} fw-semibold">
+                                    {{ $recon['customer_deposit_net'] >= 0 ? '(+) Penerimaan Bersih Titipan Deposit Pelanggan' : '(-) Pengembalian Bersih Deposit Pelanggan' }}
+                                </span>
+                                <small class="text-muted d-block">Mutasi uang titipan pelanggan (menambah/mengurangi kas tetapi bukan Laba/Rugi)</small>
+                            </td>
+                            <td class="text-end fw-semibold {{ $recon['customer_deposit_net'] >= 0 ? 'text-success' : 'text-danger' }}">
+                                {{ $recon['customer_deposit_net'] >= 0 ? '+' : '-' }} Rp {{ number_format(abs($recon['customer_deposit_net']), 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if(abs($recon['net_inventory_cash_impact']) >= 1)
+                        @if($recon['accrual_cogs_added_back'] >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-success fw-semibold">(+) HPP Barang Terjual (Dari Stok Gudang / Non-Kas)</span>
+                                <small class="text-muted d-block">Modal barang yang terjual mengurangi Laba Kotor, namun bukan pengeluaran kas langsung saat transaksi</small>
+                            </td>
+                            <td class="text-end fw-semibold text-success">
+                                + Rp {{ number_format($recon['accrual_cogs_added_back'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+                        @if($recon['stock_purchase_cash_out'] >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-danger fw-semibold">(-) Pengeluaran Kas untuk Belanja / Refill Stok (HPP)</span>
+                                <small class="text-muted d-block">Uang riil yang keluar dari Cash/Dana/Bank untuk membeli/menambah stok pada periode ini</small>
+                            </td>
+                            <td class="text-end fw-semibold text-danger">
+                                - Rp {{ number_format($recon['stock_purchase_cash_out'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+                        @endif
+
+                        @if(abs($recon['non_operating_expense_out']) >= 1)
+                        <tr>
+                            <td>
+                                <span class="text-danger fw-semibold">(-) Pengeluaran Non-Operasional (Kasbon Karyawan / Non-Usaha)</span>
+                                <small class="text-muted d-block">Uang keluar dari kas/rekening yang tidak dikategorikan sebagai beban operasional</small>
+                            </td>
+                            <td class="text-end fw-semibold text-danger">
+                                - Rp {{ number_format(abs($recon['non_operating_expense_out']), 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if(abs($recon['net_void_and_other_adjustment']) >= 1)
+                        <tr>
+                            <td>
+                                <span class="{{ $recon['net_void_and_other_adjustment'] >= 0 ? 'text-success' : 'text-danger' }} fw-semibold">
+                                    {{ $recon['net_void_and_other_adjustment'] >= 0 ? '(+) Penerimaan Kas Lainnya / Penyesuaian Void' : '(-) Refund / Pembatalan Nota Lintas Periode' }}
+                                </span>
+                                <small class="text-muted d-block">Penyesuaian kas atas pembatalan nota lintas tanggal atau penerimaan non-penjualan</small>
+                            </td>
+                            <td class="text-end fw-semibold {{ $recon['net_void_and_other_adjustment'] >= 0 ? 'text-success' : 'text-danger' }}">
+                                {{ $recon['net_void_and_other_adjustment'] >= 0 ? '+' : '-' }} Rp {{ number_format(abs($recon['net_void_and_other_adjustment']), 0, ',', '.') }}
+                            </td>
+                        </tr>
+                        @endif
+
+                        <tr class="table-primary fw-bold">
+                            <td>
+                                (=) Total Uang Es Bersih Periode Ini (Cash + Dana + Transfer Bank)
+                            </td>
+                            <td class="text-end fs-6">
+                                Rp {{ number_format($recon['reconciled_cash_total'], 0, ',', '.') }}
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            @if($recon['cash_handover_to_owner'] > 0 || $recon['salary_expense_total'] > 0)
+            <div class="bg-light rounded p-2 mt-3 small text-muted border">
+                @if($recon['cash_handover_to_owner'] > 0)
+                <div class="{{ $recon['salary_expense_total'] > 0 ? 'mb-1' : '' }}">
+                    <i class="fas fa-hand-holding-usd text-success me-1"></i>
+                    <strong>Setoran Akhir Shift Kasir:</strong> Sebesar <strong>Rp {{ number_format($recon['cash_handover_to_owner'], 0, ',', '.') }}</strong> telah diserahkan kasir ke Owner dan tetap dihitung di dalam kartu <strong>Cash</strong> (sebagai simpanan Cash Owner sebelum tutup buku).
+                </div>
+                @endif
+                @if($recon['salary_expense_total'] > 0)
+                <div>
+                    <i class="fas fa-users-cog text-primary me-1"></i>
+                    <strong>Gaji Karyawan (Payroll):</strong> Sebesar <strong>Rp {{ number_format($recon['salary_expense_total'], 0, ',', '.') }}</strong> telah mengurangi Laba Bersih sekaligus memotong saldo metode pembayaran sesuai pilihan pada sistem Payroll.
+                </div>
+                @endif
+            </div>
+            @endif
+        </div>
+    </div>
+    @endif
+
     <hr class="my-4">
 
     {{-- Info Pemisahan COGS dan Opex --}}
     <div class="alert alert-info" role="alert">
         <i class="fas fa-info-circle me-2"></i>
         <strong>Catatan:</strong> Sistem memisahkan <strong>HPP (COGS)</strong> dari <strong>Beban Operasional</strong>.
-        HPP dihitung otomatis dari selisih harga jual dan harga beli produk, sedangkan Beban Operasional adalah pengeluaran seperti gaji, listrik, dan biaya usaha lainnya.
+        HPP dihitung otomatis dari jumlah unit terjual dikali harga modal produk, sedangkan Beban Operasional adalah pengeluaran usaha seperti gaji, listrik, bensin, dan biaya operasional lainnya.
     </div>
 
     {{-- Tabel Rincian Arus Kas --}}
@@ -295,13 +527,13 @@
                     <h6 class="mb-3">Formula Perhitungan:</h6>
                     <ul class="list-unstyled mb-0 small">
                         <li class="mb-2">
-                            <strong>Laba Kotor</strong> = Total Pemasukan - HPP (dari harga jual - harga beli produk)
+                            <strong>Laba Kotor</strong> = Total Pemasukan - HPP Barang Terjual
                         </li>
                         <li class="mb-2">
-                            <strong>Laba Bersih</strong> = Laba Kotor - Beban Operasional
+                            <strong>Laba Bersih</strong> = Laba Kotor - Beban Operasional Cabang
                         </li>
                         <li>
-                            <strong>HPP (COGS)</strong> = Pengeluaran yang ditandai sebagai Harga Pokok Penjualan
+                            <strong>Uang Es Bersih</strong> = Uang Masuk Riil - Pengeluaran Riil (Setoran shift kasir ke Owner tidak memotong total Cash)
                         </li>
                     </ul>
                 </div>
@@ -314,15 +546,13 @@
                     <ul class="list-unstyled mb-0 small">
                         <li class="mb-2">
                             <strong>Tanggal:</strong>
-                            {{ $reportData['filters']['start_date'] ?? '-' }}
-                            s/d
-                            {{ $reportData['filters']['end_date'] ?? '-' }}
+                            {{ $periodBadgeText }}
                         </li>
                         <li class="mb-2">
-                            <strong>Total Transaksi:</strong> {{ $reportData['cash_flows']->total() }} item
+                            <strong>Total Mutasi Kas:</strong> {{ $reportData['cash_flows']->total() }} item
                         </li>
                         <li>
-                            <strong>Total Penjualan:</strong> {{ $reportData['transactions']->count() }} transaksi
+                            <strong>Total Nota Penjualan:</strong> {{ $reportData['transactions']->count() }} transaksi
                         </li>
                     </ul>
                 </div>
