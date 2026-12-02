@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Kasir\BulkMarkAsPaidRequest;
 use App\Http\Requests\Kasir\CompleteDeliveryTripRequest;
 use App\Http\Requests\Kasir\StoreTransactionRequest;
+use App\Http\Requests\Kasir\UpdateTransactionRequest;
 use App\Models\CashFlow;
 use App\Models\Transaction;
 use App\Services\Kasir\TransactionService;
@@ -217,11 +218,28 @@ class TransactionController extends Controller
     }
 
     /**
-     * [BARU] Menampilkan form untuk mengedit transaksi.
+     * [BARU] Menampilkan form untuk mengedit transaksi (maksimal 6 menit sejak input pertama untuk Kasir).
      */
-    public function edit(Transaction $transaction): View
+    public function edit(Transaction $transaction): View|RedirectResponse
     {
-        // Perbaikan #2: Otorisasi menggunakan Policy
+        $user = Auth::user();
+        if ((int) $transaction->business_id !== (int) $user->business_id) {
+            abort(403, 'Anda tidak memiliki akses ke transaksi ini.');
+        }
+
+        if (!$user->hasRole('admin')) {
+            if ((int) $transaction->created_by !== (int) $user->id) {
+                abort(403, 'Hanya kasir pembuat transaksi yang dapat mengedit nota ini.');
+            }
+
+            $blockReason = $transaction->getKasirEditBlockReason($user);
+            if ($blockReason !== null) {
+                return redirect()
+                    ->route('kasir.transactions.index')
+                    ->with('error', $blockReason);
+            }
+        }
+
         $this->authorize('update', $transaction);
 
         $data = $this->transactionService->getEditTransactionData($transaction);
@@ -229,19 +247,46 @@ class TransactionController extends Controller
     }
 
     /**
-     * [BARU] Memproses pembaruan transaksi.
+     * [BARU] Memproses pembaruan transaksi (maksimal 6 menit sejak input pertama untuk Kasir + wajib alasan).
      */
-    public function update(StoreTransactionRequest $request, Transaction $transaction): RedirectResponse
+    public function update(UpdateTransactionRequest $request, Transaction $transaction): RedirectResponse
     {
-        // Perbaikan #2: Otorisasi menggunakan Policy
+        $user = Auth::user();
+        if ((int) $transaction->business_id !== (int) $user->business_id) {
+            abort(403, 'Anda tidak memiliki akses ke transaksi ini.');
+        }
+
+        if (!$user->hasRole('admin')) {
+            if ((int) $transaction->created_by !== (int) $user->id) {
+                abort(403, 'Hanya kasir pembuat transaksi yang dapat mengedit nota ini.');
+            }
+
+            $blockReason = $transaction->getKasirEditBlockReason($user);
+            if ($blockReason !== null) {
+                return redirect()
+                    ->route('kasir.transactions.index')
+                    ->with('error', $blockReason);
+            }
+        }
+
         $this->authorize('update', $transaction);
 
         try {
-            $this->transactionService->updateTransaction($transaction, $request->validated());
-            \App\Support\BranchCache::flush($transaction->business_id);
-            return redirect()
-                ->route('kasir.transactions.show', $transaction->id)
-                ->with('success', 'Transaksi berhasil diperbarui.');
+            $validated = $request->validated();
+            $updated = $this->transactionService->updateTransaction($transaction, $validated, [
+                'editor_role'          => $user->hasRole('admin') ? 'admin' : 'kasir',
+                'edit_reason'          => trim((string) $validated['edit_reason']),
+                'ip_address'           => $request->ip(),
+                'enforce_kasir_window' => !$user->hasRole('admin'),
+            ]);
+            \App\Support\BranchCache::flush($updated->business_id);
+
+            $targetRoute = $updated->payment_status === 'pending'
+                ? route('kasir.pos.receiptUnpaid', $updated->id)
+                : route('kasir.transactions.show', $updated->id);
+
+            return redirect($targetRoute)
+                ->with('success', 'Transaksi berhasil diperbarui dan tercatat di log audit.');
         } catch (\Exception $e) {
             return back()->with('error', 'Gagal memperbarui transaksi: ' . $e->getMessage())->withInput();
         }

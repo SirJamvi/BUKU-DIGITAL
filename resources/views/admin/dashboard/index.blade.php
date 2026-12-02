@@ -1485,6 +1485,121 @@
 </div>
 </div>
 
+{{-- ================================================================= --}}
+{{-- [BARU] LOG AUDIT EDIT TRANSAKSI (BEFORE -> AFTER)                 --}}
+{{-- ================================================================= --}}
+<div id="transaction-edit-audit-container">
+<div class="row mb-4">
+    <div class="col-12">
+        <div class="card border-0 shadow-sm rounded-3">
+            @php
+                $editLogsCollection = $transactionEditLogs ?? collect();
+                $editSum = $transactionEditSummary ?? [
+                    'total_count' => $editLogsCollection->count(),
+                    'kasir_count' => $editLogsCollection->where('editor_role', 'kasir')->count(),
+                    'admin_count' => $editLogsCollection->where('editor_role', 'admin')->count(),
+                    'net_diff'    => (float) $editLogsCollection->sum('amount_diff'),
+                ];
+            @endphp
+            <div class="card-header bg-white py-3 px-4 border-bottom d-flex justify-content-between align-items-center flex-wrap gap-3">
+                <div>
+                    <h5 class="mb-1 fw-bold text-dark d-flex align-items-center gap-2">
+                        <i class="fas fa-file-pen text-warning"></i>
+                        <span>Log Edit Transaksi ({{ $isToday ? 'Hari Ini' : $formattedDate }})</span>
+                    </h5>
+                    <small class="text-muted">Audit perubahan item, kuantitas, nominal, dan metode pembayaran (Before → After) oleh Kasir (≤ 6 menit) maupun Admin.</small>
+                </div>
+                <div class="d-flex align-items-center flex-wrap gap-2">
+                    <span class="badge badge-soft-primary px-2 py-1">Total: {{ $editSum['total_count'] }}</span>
+                    <span class="badge badge-soft-warning px-2 py-1">Kasir: {{ $editSum['kasir_count'] }}</span>
+                    <span class="badge badge-soft-info px-2 py-1">Admin: {{ $editSum['admin_count'] }}</span>
+                    <a href="{{ route('admin.financial.shift-closings.index', ['tab' => 'edit-logs', 'edit_start_date' => $filterDate, 'edit_end_date' => $filterDate]) }}"
+                       class="btn btn-sm btn-outline-primary fw-semibold">
+                        <i class="fas fa-external-link-alt me-1"></i> Lihat Semua &amp; Detail
+                    </a>
+                </div>
+            </div>
+
+            <div class="card-body p-0">
+                @if($editLogsCollection->isNotEmpty())
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th class="ps-4">Waktu Edit &amp; Jeda</th>
+                                    <th>No. Nota</th>
+                                    <th>Pengedit</th>
+                                    <th>Perubahan (Before → After)</th>
+                                    <th class="text-end">Selisih Nominal</th>
+                                    <th class="pe-4">Alasan Edit</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach($editLogsCollection as $editLog)
+                                    @php
+                                        $editDiff = (float) $editLog->amount_diff;
+                                        $isKasirEdit = strtolower($editLog->editor_role ?? 'kasir') === 'kasir';
+                                    @endphp
+                                    <tr>
+                                        <td class="ps-4">
+                                            <span class="fw-semibold text-dark">{{ $editLog->created_at ? $editLog->created_at->format('H:i:s') : '-' }} WIB</span>
+                                            <br>
+                                            <small class="text-muted">{{ $editLog->elapsed_label }}</small>
+                                        </td>
+                                        <td>
+                                            <a href="{{ route('admin.transactions.show', $editLog->transaction_id) }}" class="fw-bold text-decoration-none">
+                                                #{{ str_pad($editLog->transaction_id, 6, '0', STR_PAD_LEFT) }}
+                                            </a>
+                                            @if($editLog->branch)
+                                                <br><small class="text-muted">{{ $editLog->branch->name }}</small>
+                                            @endif
+                                        </td>
+                                        <td>
+                                            <strong class="text-dark">{{ $editLog->editor->name ?? 'User' }}</strong>
+                                            <br>
+                                            <span class="badge {{ $isKasirEdit ? 'badge-soft-warning' : 'badge-soft-primary' }}" style="font-size: 0.7rem;">
+                                                {{ $isKasirEdit ? 'Kasir' : 'Admin' }}
+                                            </span>
+                                        </td>
+                                        <td>
+                                            @foreach(($editLog->changes_summary ?? []) as $chg)
+                                                <div class="small mb-1">
+                                                    <span class="fw-semibold">{{ $chg['label'] ?? 'Perubahan' }}:</span>
+                                                    <span class="badge badge-soft-danger font-monospace">{{ $chg['before'] ?? '-' }}</span>
+                                                    <i class="fas fa-arrow-right mx-1 text-muted"></i>
+                                                    <span class="badge badge-soft-success font-monospace">{{ $chg['after'] ?? '-' }}</span>
+                                                </div>
+                                            @endforeach
+                                        </td>
+                                        <td class="text-end">
+                                            <div class="small text-muted">Rp {{ number_format($editLog->before_total, 0, ',', '.') }} → <strong>Rp {{ number_format($editLog->after_total, 0, ',', '.') }}</strong></div>
+                                            @if($editDiff != 0)
+                                                <span class="badge {{ $editDiff > 0 ? 'badge-soft-success' : 'badge-soft-danger' }}" style="font-size: 0.7rem;">
+                                                    {{ $editDiff > 0 ? '+' : '-' }}Rp {{ number_format(abs($editDiff), 0, ',', '.') }}
+                                                </span>
+                                            @endif
+                                        </td>
+                                        <td class="pe-4">
+                                            <small class="text-dark">{{ $editLog->edit_reason ?: '-' }}</small>
+                                        </td>
+                                    </tr>
+                                @endforeach
+                            </tbody>
+                        </table>
+                    </div>
+                @else
+                    <div class="p-4 text-center text-muted">
+                        <i class="fas fa-file-pen fa-2x mb-2 text-secondary opacity-50"></i>
+                        <h6 class="fw-bold text-secondary mb-1">Belum Ada Edit Transaksi</h6>
+                        <p class="small mb-0">Tidak ada perubahan transaksi oleh kasir maupun admin pada tanggal {{ $formattedDate }}.</p>
+                    </div>
+                @endif
+            </div>
+        </div>
+    </div>
+</div>
+</div>
+
 {{-- MONITORING HISTORY PECAH BALL --}}
 <div id="pecah-ball-container">
 <div class="row mb-4">

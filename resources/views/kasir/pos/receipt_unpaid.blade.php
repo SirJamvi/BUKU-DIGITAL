@@ -275,6 +275,38 @@
             background: #128C7E;
         }
 
+        .btn-warning {
+            background: #f59e0b;
+            color: #111827;
+        }
+
+        .btn-warning:hover {
+            background: #d97706;
+            color: #111827;
+        }
+
+        .receipt-flash {
+            max-width: 600px;
+            margin: 12px auto 0 auto;
+            padding: 10px 14px;
+            border-radius: 6px;
+            font-family: Arial, sans-serif;
+            font-size: 10pt;
+            text-align: center;
+        }
+
+        .receipt-flash-success {
+            background: #dcfce7;
+            color: #166534;
+            border: 1px solid #86efac;
+        }
+
+        .receipt-flash-error {
+            background: #fee2e2;
+            color: #991b1b;
+            border: 1px solid #fca5a5;
+        }
+
         /* ========================================= */
         /* PRINT STYLES */
         /* ========================================= */
@@ -299,6 +331,17 @@
 </head>
 
 <body>
+    @if(session('success'))
+        <div class="no-print receipt-flash receipt-flash-success">
+            <strong>Berhasil:</strong> {{ session('success') }}
+        </div>
+    @endif
+    @if(session('error'))
+        <div class="no-print receipt-flash receipt-flash-error">
+            <strong>Error:</strong> {{ session('error') }}
+        </div>
+    @endif
+
     <div class="receipt-container" id="receipt-area">
         {{-- ========================================= --}}
         {{-- HEADER --}}
@@ -424,6 +467,20 @@
                 📋 Cetak Surat Jalan Driver
             </a>
             @endif
+            @can('update', $transaction)
+                @php
+                    $isAdminViewer = auth()->check() && auth()->user()->hasRole('admin');
+                    $receiptEditRem = $isAdminViewer ? null : $transaction->kasirEditRemainingSeconds();
+                @endphp
+                <span id="receipt-edit-wrap" @if(!$isAdminViewer) data-remaining-seconds="{{ $receiptEditRem }}" @endif>
+                    <a href="{{ route('kasir.transactions.edit', $transaction->id) }}" class="btn btn-warning" id="receipt-edit-btn">
+                        ✏️ Edit Transaksi
+                        @if(!$isAdminViewer)
+                            (<span id="receipt-edit-timer">{{ sprintf('%02d:%02d', intdiv((int) $receiptEditRem, 60), ((int) $receiptEditRem) % 60) }}</span>)
+                        @endif
+                    </a>
+                </span>
+            @endcan
         </div>
 
         <div class="wa-input-container" style="display: flex; flex-direction: column; gap: 10px; align-items: center;">
@@ -497,6 +554,36 @@
                 btn.disabled = false;
             });
         }
+
+        document.addEventListener('DOMContentLoaded', function() {
+            const wrap = document.getElementById('receipt-edit-wrap');
+            const timerEl = document.getElementById('receipt-edit-timer');
+            const editBtn = document.getElementById('receipt-edit-btn');
+            if (!wrap || !timerEl || !wrap.dataset.remainingSeconds) return;
+
+            let rem = parseInt(wrap.dataset.remainingSeconds || '0', 10);
+            function renderReceiptTimer() {
+                if (rem <= 0) {
+                    if (editBtn) {
+                        editBtn.removeAttribute('href');
+                        editBtn.style.opacity = '0.6';
+                        editBtn.style.pointerEvents = 'none';
+                        editBtn.innerHTML = '🔒 Waktu Edit 6 Menit Habis';
+                    }
+                    return false;
+                }
+                const m = String(Math.floor(rem / 60)).padStart(2, '0');
+                const s = String(rem % 60).padStart(2, '0');
+                timerEl.textContent = m + ':' + s;
+                return true;
+            }
+            if (renderReceiptTimer()) {
+                const iv = setInterval(function() {
+                    rem -= 1;
+                    if (!renderReceiptTimer()) clearInterval(iv);
+                }, 1000);
+            }
+        });
     </script>
 </body>
 

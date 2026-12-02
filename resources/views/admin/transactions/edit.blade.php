@@ -13,6 +13,8 @@
 'transaction' => $transaction,
 'products' => $products,
 'customers' => $customers,
+'paymentMethods' => $paymentMethods,
+'is_admin_edit' => true,
 // [BARU] Kirimkan rute update khusus untuk Admin
 'update_route' => route('admin.transactions.update', $transaction->id)
 ])

@@ -13,13 +13,12 @@ class TransactionPolicy
      */
     public function update(User $user, Transaction $transaction): bool
     {
-        // PERBAIKAN: Jika pengguna adalah admin (role utama maupun rangkap), selalu izinkan.
         if ($user->hasRole('admin')) {
-            return true;
+            return (int) $user->business_id === (int) $transaction->business_id
+                && $transaction->status !== 'cancelled'
+                && empty($transaction->voided_at);
         }
 
-        // Jika bukan admin (kasir), terapkan aturan lama.
-        return $user->id === $transaction->created_by && 
-               $transaction->created_at->gt(now()->subMinutes(15));
+        return $transaction->isEditableByKasir($user);
     }
 }

@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\View\View;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use App\Exports\ExpensesExport;
 use Maatwebsite\Excel\Facades\Excel;
@@ -469,7 +470,92 @@ class FinancialController extends Controller
             ->orderBy('name')
             ->get();
 
-        return view('admin.financial.shift_closings', compact('closings', 'kpi', 'branches', 'cashiers'));
+        // Tab Aktif & Audit Log Edit Transaksi (Before → After)
+        $activeTab = $request->input('tab') === 'edit-logs' ? 'edit-logs' : 'shift';
+
+        $editEditors = \App\Models\User::where('business_id', $businessId)
+            ->where(function ($q) {
+                $q->whereIn('role', ['kasir', 'admin'])
+                  ->orWhereJsonContains('secondary_roles', 'kasir')
+                  ->orWhereJsonContains('secondary_roles', 'admin');
+            })
+            ->orderBy('name')
+            ->get(['id', 'name', 'role']);
+
+        $editKpi = [
+            'total_edits'     => 0,
+            'kasir_edits'     => 0,
+            'admin_edits'     => 0,
+            'net_amount_diff' => 0.0,
+        ];
+
+        if (Schema::hasTable('transaction_edit_logs')) {
+            $editQuery = \App\Models\TransactionEditLog::where('business_id', $businessId)
+                ->with(['transaction', 'editor', 'branch']);
+
+            if ($context->isBranch() && $context->getBranchId() !== null) {
+                $editQuery->where('branch_id', $context->getBranchId());
+            } elseif ($request->filled('edit_branch_id')) {
+                $editQuery->where('branch_id', $request->edit_branch_id);
+            }
+
+            if ($request->filled('edit_user_id')) {
+                $editQuery->where('edited_by', $request->edit_user_id);
+            }
+
+            if ($request->filled('editor_role') && in_array($request->editor_role, ['kasir', 'admin'], true)) {
+                $editQuery->where('editor_role', $request->editor_role);
+            }
+
+            if ($request->filled('edit_start_date')) {
+                $editQuery->whereDate('created_at', '>=', $request->edit_start_date);
+            }
+            if ($request->filled('edit_end_date')) {
+                $editQuery->whereDate('created_at', '<=', $request->edit_end_date);
+            }
+
+            if ($request->filled('edit_search')) {
+                $rawSearch = trim((string) $request->edit_search);
+                $numericSearch = ltrim($rawSearch, '#');
+                $editQuery->where(function ($q) use ($rawSearch, $numericSearch) {
+                    if (ctype_digit($numericSearch) && $numericSearch !== '') {
+                        $q->where('transaction_id', (int) $numericSearch);
+                    }
+                    $q->orWhere('edit_reason', 'LIKE', '%' . $rawSearch . '%')
+                      ->orWhere('before_customer_name', 'LIKE', '%' . $rawSearch . '%')
+                      ->orWhere('after_customer_name', 'LIKE', '%' . $rawSearch . '%');
+                });
+            }
+
+            $editKpi['total_edits'] = (clone $editQuery)->count();
+            $editKpi['kasir_edits'] = (clone $editQuery)->where('editor_role', 'kasir')->count();
+            $editKpi['admin_edits'] = (clone $editQuery)->where('editor_role', 'admin')->count();
+            $editKpi['net_amount_diff'] = (float) (clone $editQuery)->sum('amount_diff');
+
+            $editLogs = $editQuery->latest('created_at')
+                ->latest('id')
+                ->paginate(15, ['*'], 'edit_logs_page')
+                ->withQueryString();
+            $editLogsCount = $editKpi['total_edits'];
+        } else {
+            $editLogs = new \Illuminate\Pagination\LengthAwarePaginator([], 0, 15, 1, [
+                'path'     => $request->url(),
+                'pageName' => 'edit_logs_page',
+            ]);
+            $editLogsCount = 0;
+        }
+
+        return view('admin.financial.shift_closings', compact(
+            'closings',
+            'kpi',
+            'branches',
+            'cashiers',
+            'activeTab',
+            'editLogs',
+            'editKpi',
+            'editEditors',
+            'editLogsCount'
+        ));
     }
 
     /**

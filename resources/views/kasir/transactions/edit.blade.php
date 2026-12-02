@@ -57,6 +57,43 @@
 @endpush
 
 @section('content')
+@php
+    $isAdminEdit = !empty($is_admin_edit) || (isset($update_route) && str_contains($update_route, '/admin/'));
+    $remainingSeconds = $isAdminEdit ? null : $transaction->kasirEditRemainingSeconds();
+@endphp
+
+@if($errors->any())
+<div class="alert alert-danger alert-dismissible fade show mb-3" role="alert">
+    <strong><i class="fas fa-exclamation-triangle me-1"></i> Gagal menyimpan perubahan:</strong>
+    <ul class="mb-0 mt-1 small">
+        @foreach($errors->all() as $err)
+            <li>{{ $err }}</li>
+        @endforeach
+    </ul>
+    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+</div>
+@endif
+
+@if(!$isAdminEdit)
+<div id="kasir-edit-countdown-banner"
+     class="alert alert-warning d-flex align-items-center justify-content-between flex-wrap gap-2 shadow-sm mb-3"
+     data-remaining-seconds="{{ $remainingSeconds }}">
+    <div>
+        <i class="fas fa-hourglass-half me-2"></i>
+        <strong>Batas Waktu Edit Kasir ({{ \App\Models\Transaction::KASIR_EDIT_WINDOW_MINUTES }} Menit dari Input Pertama):</strong>
+        <span class="small d-block d-md-inline ms-md-1">
+            Nota diinput pada {{ $transaction->created_at ? $transaction->created_at->format('d/m/Y H:i:s') : '-' }} WIB. Anda dapat mengedit ulang selama sisa waktu masih tersedia.
+        </span>
+    </div>
+    <div class="d-flex align-items-center gap-2">
+        <span class="badge bg-dark fs-6 font-monospace px-3 py-2" id="kasir-edit-timer-badge">
+            <i class="fas fa-clock me-1"></i>
+            <span id="kasir-edit-timer-text">{{ sprintf('%02d:%02d', intdiv((int) $remainingSeconds, 60), ((int) $remainingSeconds) % 60) }}</span>
+        </span>
+    </div>
+</div>
+@endif
+
 <form action="{{ $update_route ?? route('kasir.transactions.update', $transaction->id) }}" method="POST" id="pos-form">
     @csrf
     @method('PUT')
@@ -141,8 +178,34 @@
                         </select>
                     </div>
 
+                    <div class="mb-3">
+                        <label for="notes" class="form-label">Catatan Transaksi <small class="text-muted">(Opsional)</small></label>
+                        <input type="text" name="notes" id="notes" class="form-control form-control-sm" value="{{ old('notes', $transaction->notes) }}" placeholder="Catatan tambahan pada nota...">
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="edit_reason" class="form-label fw-bold">
+                            Alasan Edit Transaksi
+                            @if(!$isAdminEdit)
+                                <span class="text-danger">*</span>
+                            @else
+                                <small class="text-muted fw-normal">(Opsional untuk Admin)</small>
+                            @endif
+                        </label>
+                        <textarea name="edit_reason"
+                                  id="edit_reason"
+                                  rows="2"
+                                  class="form-control @error('edit_reason') is-invalid @enderror"
+                                  placeholder="Contoh: Pelanggan ubah jumlah pesanan dari 20 kg menjadi 10 kg"
+                                  @if(!$isAdminEdit) required minlength="3" maxlength="500" @endif>{{ old('edit_reason') }}</textarea>
+                        @error('edit_reason')
+                            <div class="invalid-feedback">{{ $message }}</div>
+                        @enderror
+                        <small class="text-muted">Setiap perubahan akan dicatat ke Log Audit Admin (Before → After).</small>
+                    </div>
+
                     <div class="d-grid">
-                        <button type="submit" class="btn btn-checkout"><i class="fas fa-save me-2"></i> SIMPAN PERUBAHAN</button>
+                        <button type="submit" class="btn btn-checkout" id="btn-submit-edit"><i class="fas fa-save me-2"></i> SIMPAN PERUBAHAN</button>
                     </div>
                 </div>
             </x-card>
@@ -195,10 +258,10 @@
                         <span class="fw-bold small">${item.name}</span><br>
                         <small class="text-muted">Rp ${formatRupiah(item.price)}</small>
                     </td>
-                    <td class="align-middle" style="width: 140px;">
+                    <td class="align-middle" style="width: 165px;">
                         <div class="d-flex align-items-center justify-content-center">
                             <button type="button" class="btn btn-sm btn-outline-secondary px-2" onclick="updateQuantity(${productId}, -1)">-</button>
-                            <span class="mx-3 fw-bold" style="min-width: 20px; text-align: center;">${item.quantity}</span>
+                            <input type="number" min="1" class="form-control form-control-sm text-center fw-bold mx-1" style="width: 58px;" value="${item.quantity}" onchange="setQuantity(${productId}, this.value)">
                             <button type="button" class="btn btn-sm btn-outline-secondary px-2" onclick="updateQuantity(${productId}, 1)">+</button>
                         </div>
                     </td>
@@ -229,6 +292,17 @@
                 }
                 renderCart();
             }
+        }
+
+        window.setQuantity = function(productId, rawValue) {
+            if (!cart[productId]) return;
+            const parsed = parseInt(rawValue, 10);
+            if (isNaN(parsed) || parsed <= 0) {
+                delete cart[productId];
+            } else {
+                cart[productId].quantity = parsed;
+            }
+            renderCart();
         }
 
         function formatRupiah(angka) {
@@ -269,6 +343,47 @@
         }
 
         renderCart(); // Render keranjang dengan data awal
+
+        // Countdown 6 Menit untuk halaman Edit Kasir (berbasis sisa detik dari server)
+        const countdownBanner = document.getElementById('kasir-edit-countdown-banner');
+        const timerText = document.getElementById('kasir-edit-timer-text');
+        const timerBadge = document.getElementById('kasir-edit-timer-badge');
+        const submitBtn = document.getElementById('btn-submit-edit');
+
+        if (countdownBanner && timerText) {
+            let remaining = parseInt(countdownBanner.dataset.remainingSeconds || '0', 10);
+
+            function renderCountdown() {
+                if (remaining <= 0) {
+                    timerText.textContent = '00:00';
+                    countdownBanner.classList.remove('alert-warning');
+                    countdownBanner.classList.add('alert-danger');
+                    if (timerBadge) {
+                        timerBadge.classList.remove('bg-dark');
+                        timerBadge.classList.add('bg-danger');
+                    }
+                    if (submitBtn) {
+                        submitBtn.disabled = true;
+                        submitBtn.innerHTML = '<i class="fas fa-lock me-2"></i> WAKTU EDIT 6 MENIT HABIS';
+                    }
+                    return false;
+                }
+
+                const mins = String(Math.floor(remaining / 60)).padStart(2, '0');
+                const secs = String(remaining % 60).padStart(2, '0');
+                timerText.textContent = mins + ':' + secs;
+                return true;
+            }
+
+            if (renderCountdown()) {
+                const intervalId = setInterval(function() {
+                    remaining -= 1;
+                    if (!renderCountdown()) {
+                        clearInterval(intervalId);
+                    }
+                }, 1000);
+            }
+        }
     });
 </script>
 @endpush

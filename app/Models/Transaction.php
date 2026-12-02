@@ -4,14 +4,21 @@ namespace App\Models;
 
 use App\Traits\BelongsToBusiness;
 use App\Traits\BelongsToBranch;
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Str;
 
 class Transaction extends Model
 {
     use HasFactory, BelongsToBusiness, BelongsToBranch;
+
+    /**
+     * Batas waktu edit transaksi oleh Kasir sejak input pertama (menit).
+     */
+    public const KASIR_EDIT_WINDOW_MINUTES = 6;
 
     protected $fillable = [
         'business_id',
@@ -146,6 +153,82 @@ class Transaction extends Model
     public function voidedBy(): BelongsTo
     {
         return $this->belongsTo(User::class, 'voided_by');
+    }
+
+    /**
+     * Riwayat log edit transaksi (Before → After).
+     */
+    public function editLogs(): HasMany
+    {
+        return $this->hasMany(TransactionEditLog::class, 'transaction_id')
+            ->latest('created_at')
+            ->latest('id');
+    }
+
+    /**
+     * Batas waktu akhir (deadline) edit oleh Kasir sejak transaksi pertama kali dibuat.
+     */
+    public function kasirEditDeadline(): ?Carbon
+    {
+        if (!$this->created_at) {
+            return null;
+        }
+
+        return $this->created_at->copy()->addMinutes(self::KASIR_EDIT_WINDOW_MINUTES);
+    }
+
+    /**
+     * Sisa detik jendela edit Kasir (0 jika sudah lewat batas 6 menit).
+     */
+    public function kasirEditRemainingSeconds(): int
+    {
+        $deadline = $this->kasirEditDeadline();
+        if (!$deadline) {
+            return 0;
+        }
+
+        return max(0, (int) now()->diffInSeconds($deadline, false));
+    }
+
+    /**
+     * Mengembalikan pesan alasan mengapa Kasir tidak boleh mengedit transaksi ini, atau null jika diizinkan.
+     */
+    public function getKasirEditBlockReason(User $user): ?string
+    {
+        if ((int) $user->business_id !== (int) $this->business_id) {
+            return 'Anda tidak memiliki akses ke transaksi ini.';
+        }
+
+        if ((int) $user->id !== (int) $this->created_by) {
+            return 'Hanya kasir pembuat transaksi yang dapat mengedit nota ini.';
+        }
+
+        if ($this->status === 'cancelled' || !empty($this->voided_at)) {
+            return 'Transaksi yang sudah dibatalkan (Void) tidak dapat diedit.';
+        }
+
+        if ((float) ($this->deposit_used ?? 0) > 0) {
+            return 'Transaksi yang menggunakan Saldo Deposit tidak dapat diedit oleh Kasir. Hubungi Admin.';
+        }
+
+        if ($this->order_status === 'delivered' || $this->delivery_status === 'delivered' || !empty($this->delivered_at)) {
+            return 'Transaksi pengiriman yang sudah selesai dikirim (Delivered) tidak dapat diedit oleh Kasir.';
+        }
+
+        $deadline = $this->kasirEditDeadline();
+        if (!$deadline || now()->gt($deadline)) {
+            return 'Batas waktu edit kasir (6 menit sejak input pertama) telah berakhir. Hubungi Admin untuk koreksi.';
+        }
+
+        return null;
+    }
+
+    /**
+     * Cek apakah Kasir diizinkan mengedit transaksi ini (SSOT untuk Policy & UI).
+     */
+    public function isEditableByKasir(User $user): bool
+    {
+        return $this->getKasirEditBlockReason($user) === null;
     }
 
     /**

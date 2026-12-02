@@ -221,6 +221,16 @@ class DashboardController extends Controller
             // --- LOG AKTIVITAS PELUNASAN KASBON & PENGIRIMAN HARI INI ---
             $dashboardData['settlementLogs'] = $this->dashboardService->getSettlementAuditLogs($businessId, $filterDate);
 
+            // --- LOG AUDIT EDIT TRANSAKSI (BEFORE -> AFTER) ---
+            $transactionEditLogs = $this->dashboardService->getTransactionEditLogs($businessId, $filterDate, 20);
+            $dashboardData['transactionEditLogs'] = $transactionEditLogs;
+            $dashboardData['transactionEditSummary'] = [
+                'total_count' => $transactionEditLogs->count(),
+                'kasir_count' => $transactionEditLogs->where('editor_role', 'kasir')->count(),
+                'admin_count' => $transactionEditLogs->where('editor_role', 'admin')->count(),
+                'net_diff'    => (float) $transactionEditLogs->sum('amount_diff'),
+            ];
+
             // --- LIVE MONITORING PERBANDINGAN ANTAR CABANG (MODE KONSOLIDASI PUSAT) ---
             $context = app(\App\Support\BranchContext::class);
             if ($context->isConsolidated() || session('active_branch_id') === 'all') {

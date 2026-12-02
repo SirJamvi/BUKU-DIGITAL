@@ -56,6 +56,7 @@ class StoreTransactionRequest extends FormRequest
             'payment_method' => ['nullable', 'string', 'max:50'],
             'total_amount' => ['required', 'numeric', 'min:0'],
             'notes' => ['nullable', 'string'],
+            'edit_reason' => ['nullable', 'string', 'max:500'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'integer', 'exists:products,id'],
             'items.*.product_variant_id' => ['nullable'],

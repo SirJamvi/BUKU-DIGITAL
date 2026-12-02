@@ -2,37 +2,34 @@
 
 namespace App\Http\Requests\Kasir;
 
-use Illuminate\Foundation\Http\FormRequest;
-
-class UpdateTransactionRequest extends FormRequest
+class UpdateTransactionRequest extends StoreTransactionRequest
 {
     /**
-     * Tentukan apakah pengguna berwenang untuk membuat request ini.
-     *
-     * @return bool
-     */
-    public function authorize(): bool
-    {
-        // SOP mengizinkan kasir untuk 'update_own'.
-        // Otorisasi yang lebih spesifik (misal: hanya dalam 5 menit setelah transaksi)
-        // sebaiknya ditangani di dalam policy (misal: TransactionPolicy).
-        $transaction = $this->route('transaction');
-        return $this->user()->can('update', $transaction);
-    }
-
-    /**
-     * Mendapatkan aturan validasi yang berlaku untuk request ini.
+     * Aturan validasi pembaruan transaksi oleh Kasir (wajib menyertakan alasan edit).
      *
      * @return array<string, mixed>
      */
     public function rules(): array
     {
-        // Kasir umumnya hanya diizinkan mengedit detail minor seperti catatan
-        // atau mengubah pelanggan jika terjadi kesalahan input.
-        // Mengubah detail finansial (item, harga) seharusnya tidak diizinkan.
+        $rules = parent::rules();
+        $rules['edit_reason'] = ['required', 'string', 'min:3', 'max:500'];
+
+        return $rules;
+    }
+
+    /**
+     * Pesan validasi kustom dalam Bahasa Indonesia.
+     *
+     * @return array<string, string>
+     */
+    public function messages(): array
+    {
         return [
-            'customer_id' => ['nullable', 'integer', 'exists:customers,id'],
-            'notes' => ['nullable', 'string'],
+            'edit_reason.required' => 'Alasan edit transaksi wajib diisi.',
+            'edit_reason.min'      => 'Alasan edit transaksi minimal 3 karakter.',
+            'edit_reason.max'      => 'Alasan edit transaksi maksimal 500 karakter.',
+            'items.required'       => 'Minimal harus ada 1 produk dalam transaksi.',
+            'items.min'            => 'Minimal harus ada 1 produk dalam transaksi.',
         ];
     }
 }

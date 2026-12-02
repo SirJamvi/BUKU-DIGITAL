@@ -30,6 +30,11 @@
                     <tr>
                         <td>
                             <span class="fw-bold">{{ $transaction->receiptNumber() }}</span>
+                            @if(($transaction->edit_logs_count ?? 0) > 0)
+                                <span class="badge bg-info bg-opacity-10 text-info border border-info ms-1" style="font-size: 0.7rem;" title="Transaksi ini pernah diedit">
+                                    <i class="fas fa-pen me-1"></i>Diedit {{ $transaction->edit_logs_count }}x
+                                </span>
+                            @endif
                         </td>
                         <td>{{ $transaction->transaction_date->isoFormat('D MMMM YYYY, HH:mm') }}</td>
                         <td>{{ $transaction->customer->name ?? 'Umum' }}</td>
@@ -61,11 +66,23 @@
                                 <i class="fas fa-eye"></i>
                             </x-button>
                             
-                            {{-- TOMBOL EDIT BARU DENGAN OTORISASI --}}
+                            {{-- TOMBOL EDIT BARU DENGAN OTORISASI + COUNTDOWN 6 MENIT --}}
                             @can('update', $transaction)
-                                <x-button href="{{ route('kasir.transactions.edit', $transaction->id) }}" variant="warning" class="btn-sm">
-                                    <i class="fas fa-edit"></i>
-                                </x-button>
+                                @php
+                                    $isAdminUser = auth()->check() && auth()->user()->hasRole('admin');
+                                    $remSecs = $isAdminUser ? null : $transaction->kasirEditRemainingSeconds();
+                                @endphp
+                                <span class="d-inline-flex align-items-center gap-1 kasir-edit-action-wrap"
+                                      @if(!$isAdminUser) data-remaining-seconds="{{ $remSecs }}" @endif>
+                                    <a href="{{ route('kasir.transactions.edit', $transaction->id) }}"
+                                       class="btn btn-warning btn-sm fw-semibold kasir-edit-btn"
+                                       title="Edit Transaksi">
+                                        <i class="fas fa-edit"></i>
+                                        @if(!$isAdminUser)
+                                            <span class="badge bg-dark text-white ms-1 font-monospace kasir-countdown-badge">{{ sprintf('%02d:%02d', intdiv((int) $remSecs, 60), ((int) $remSecs) % 60) }}</span>
+                                        @endif
+                                    </a>
+                                </span>
                             @endcan
                         </td>
                     </tr>
@@ -292,4 +309,43 @@
     </script>
     @endif
     @endforeach
+
+    <script>
+    document.addEventListener('DOMContentLoaded', function() {
+        const wraps = document.querySelectorAll('.kasir-edit-action-wrap[data-remaining-seconds]');
+        if (!wraps.length) return;
+
+        function formatMMSS(totalSec) {
+            const m = String(Math.floor(totalSec / 60)).padStart(2, '0');
+            const s = String(totalSec % 60).padStart(2, '0');
+            return m + ':' + s;
+        }
+
+        function tickAll() {
+            let anyActive = false;
+            wraps.forEach(function(wrap) {
+                let sec = parseInt(wrap.dataset.remainingSeconds || '0', 10);
+                if (sec <= 0) {
+                    const btn = wrap.querySelector('.kasir-edit-btn');
+                    if (btn) {
+                        wrap.innerHTML = '<span class="badge bg-secondary" title="Batas waktu edit 6 menit berakhir"><i class="fas fa-lock me-1"></i>6m Habis</span>';
+                    }
+                    return;
+                }
+                anyActive = true;
+                const badge = wrap.querySelector('.kasir-countdown-badge');
+                if (badge) badge.textContent = formatMMSS(sec);
+                wrap.dataset.remainingSeconds = String(sec - 1);
+            });
+            return anyActive;
+        }
+
+        tickAll();
+        const timer = setInterval(function() {
+            if (!tickAll()) {
+                clearInterval(timer);
+            }
+        }, 1000);
+    });
+    </script>
 @endsection

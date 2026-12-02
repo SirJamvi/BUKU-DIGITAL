@@ -14,6 +14,7 @@ use Illuminate\Http\Request;
 use Illuminate\View\View;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Carbon\Carbon;
 
 class TransactionController extends Controller
@@ -35,7 +36,12 @@ class TransactionController extends Controller
 
     public function show(Transaction $transaction): View
     {
-        $transaction->load('customer', 'createdBy', 'voidedBy', 'details.product');
+        $relations = ['customer', 'createdBy', 'voidedBy', 'details.product'];
+        if (Schema::hasTable('transaction_edit_logs')) {
+            $relations[] = 'editLogs.editor';
+            $relations[] = 'editLogs.branch';
+        }
+        $transaction->load($relations);
         return view('admin.transactions.show', compact('transaction'));
     }
 
@@ -56,11 +62,19 @@ class TransactionController extends Controller
                 ->with('error', "Transaksi #{$transaction->id} sudah dibatalkan (Void) dan tidak dapat diperbarui.");
         }
         try {
-            app(KasirTransactionService::class)->updateTransaction($transaction, $request->validated());
+            $validated = $request->validated();
+            $reason = trim((string) ($request->input('edit_reason') ?: 'Diperbarui oleh Admin'));
+
+            app(KasirTransactionService::class)->updateTransaction($transaction, $validated, [
+                'editor_role'          => 'admin',
+                'edit_reason'          => $reason,
+                'ip_address'           => $request->ip(),
+                'enforce_kasir_window' => false,
+            ]);
             \App\Support\BranchCache::flush($transaction->business_id);
             return redirect()
                 ->route('admin.transactions.show', $transaction->id)
-                ->with('success', 'Transaksi berhasil diperbarui oleh Admin.');
+                ->with('success', 'Transaksi berhasil diperbarui oleh Admin dan tercatat di log audit.');
         } catch (\Exception $e) {
             return back()->with('error', 'Gagal memperbarui transaksi: ' . $e->getMessage())->withInput();
         }

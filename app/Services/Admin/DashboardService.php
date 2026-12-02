@@ -8,12 +8,14 @@ use App\Models\Inventory;
 use App\Models\Branch;
 use App\Models\User;
 use App\Models\UserActivityLog;
+use App\Models\TransactionEditLog;
 use App\Models\FundAllocationSetting;
 use App\Models\CashFlow;
 use App\Models\CashierOpeningBalance;
 use App\Models\Customer;
 use App\Models\CustomerDepositLog;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Schema;
 use Carbon\Carbon;
 use App\Services\Admin\FinancialService;
 use App\Services\Accounting\DailyTransactionSummaryService;
@@ -966,6 +968,24 @@ class DashboardService
             })
             ->whereDate('created_at', $filterDate)
             ->orderBy('created_at', 'desc')
+            ->get();
+    }
+
+    /**
+     * Mengambil log audit edit transaksi (Before → After) pada tanggal filter berjalan.
+     */
+    public function getTransactionEditLogs(int $businessId, Carbon $filterDate, int $limit = 20): \Illuminate\Support\Collection
+    {
+        if (!Schema::hasTable('transaction_edit_logs')) {
+            return collect();
+        }
+
+        return TransactionEditLog::with(['transaction', 'editor', 'branch'])
+            ->where('business_id', $businessId)
+            ->whereDate('created_at', $filterDate)
+            ->latest('created_at')
+            ->latest('id')
+            ->limit($limit)
             ->get();
     }
 
