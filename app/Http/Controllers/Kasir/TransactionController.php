@@ -714,6 +714,20 @@ class TransactionController extends Controller
                     ? round((float) $validated['deposits'][$transaction->id], 2)
                     : 0.0;
 
+                $isSplitActive = !$isExplicitKasbon
+                    && ((string) ($validated['split_enabled'][$transaction->id] ?? '0') === '1');
+                $splitMethodSlug = $isSplitActive
+                    ? \Illuminate\Support\Str::slug((string) ($validated['split_methods'][$transaction->id] ?? ''))
+                    : '';
+                $splitAmountRaw = $isSplitActive
+                    ? round((float) ($validated['split_amounts'][$transaction->id] ?? 0), 2)
+                    : 0.0;
+                $useSplit = $isSplitActive && $splitAmountRaw > 0 && $splitMethodSlug !== '';
+
+                if ($useSplit && !$transaction->customer_id) {
+                    throw new \RuntimeException('Bayar campur (split payment) hanya berlaku untuk pelanggan terdaftar.');
+                }
+
                 // Upload bukti pembayaran non-tunai (1 file untuk order ini + kasbon lama + kelebihan deposit pada kartu ini)
                 $proofPath = null;
                 if (!$isExplicitKasbon && !$isCashChosen && $request->hasFile("payment_proofs.{$transaction->id}")) {
@@ -723,7 +737,16 @@ class TransactionController extends Controller
                     $uploadedProofPaths[] = $proofPath;
                 }
 
-                // 2A. Pelunasan Nota Kasbon Sebelumnya (FIFO / Dipilih Kasir)
+                $splitProofPath = null;
+                if ($useSplit && $splitMethodSlug !== 'cash' && $request->hasFile("payment_proofs_split.{$transaction->id}")) {
+                    $splitProofPath = \App\Services\ProofUploadService::uploadPaymentProof(
+                        $request->file("payment_proofs_split.{$transaction->id}")
+                    );
+                    $uploadedProofPaths[] = $splitProofPath;
+                }
+
+                // Lock & validasi nota kasbon sebelumnya jika ada
+                $oldKasbons = collect();
                 if (!empty($requestedOldIds)) {
                     if (!$transaction->customer_id) {
                         throw new \RuntimeException('Pelunasan kasbon sebelumnya hanya berlaku untuk pelanggan terdaftar.');
@@ -756,82 +779,78 @@ class TransactionController extends Controller
                             'Satu atau lebih nota kasbon sebelumnya sudah dilunasi atau berubah status. Silakan muat ulang halaman agar perhitungan kas tetap akurat.'
                         );
                     }
+                }
 
-                    foreach ($oldKasbons as $oldKb) {
-                        $kbDate = (!$isCashChosen && $dateMode === 'nota_date')
-                            ? Carbon::parse($oldKb->transaction_date)->startOfDay()
-                            : now();
+                $oldKasbonTotal = round((float) $oldKasbons->sum(fn ($kb) => (float) $kb->effective_payable_amount), 2);
+                $currentOrderPayable = $isOrderSettled ? round((float) $transaction->effective_payable_amount, 2) : 0.0;
+                $totalAllocated = round($oldKasbonTotal + $currentOrderPayable + $depositAmount, 2);
 
-                        \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
-                            (int) $oldKb->business_id,
-                            $activeBranchId ? (int) $activeBranchId : null,
-                            $kbDate
-                        );
+                if ($useSplit && $splitAmountRaw > $totalAllocated + 0.001) {
+                    throw new \RuntimeException(
+                        'Nominal metode pembayaran ke-2 (Rp ' . number_format($splitAmountRaw, 0, ',', '.')
+                        . ') melebihi total uang diterima (Rp ' . number_format($totalAllocated, 0, ',', '.') . ').'
+                    );
+                }
 
-                        $originBranchName = $oldKb->branch ? $oldKb->branch->name : 'Cabang Asal';
-                        $isCrossBranch = ((int) $oldKb->branch_id !== (int) $activeBranchId);
+                $rem1 = $useSplit ? max(0.0, round($totalAllocated - $splitAmountRaw, 2)) : $totalAllocated;
+                $rem2 = $useSplit ? $splitAmountRaw : 0.0;
 
-                        $kbNotePrefix = "[Pelunasan Sekalian Pengiriman {$tripCode} di {$activeBranchName}";
-                        if ($isCrossBranch) {
-                            $kbNotePrefix .= " (Nota Asal: {$originBranchName})";
-                        }
-                        if (!empty($orderNote)) {
-                            $kbNotePrefix .= " - {$orderNote}";
-                        }
-                        $kbNotePrefix .= ']';
+                // 2A. Pelunasan Nota Kasbon Sebelumnya (FIFO / Dipilih Kasir)
+                foreach ($oldKasbons as $oldKb) {
+                    $kbPayable = round((float) $oldKb->effective_payable_amount, 2);
+                    $from1 = round(min($kbPayable, $rem1), 2);
+                    $rem1 = max(0.0, round($rem1 - $from1, 2));
+                    $from2 = round($kbPayable - $from1, 2);
+                    $rem2 = max(0.0, round($rem2 - $from2, 2));
 
-                        $kbUpdate = [
-                            'payment_status'            => 'paid',
-                            'initial_payment_method'    => $oldKb->initial_payment_method ?: ($oldKb->payment_method ?: 'kasbon'),
-                            'settlement_payment_method' => $methodSlug,
-                            'settled_at'                => now(),
-                            'payment_method'            => $methodSlug,
-                            'notes'                     => ($oldKb->notes ? $oldKb->notes . ' | ' : '') . $kbNotePrefix,
-                        ];
-                        if ($proofPath) {
-                            $kbUpdate['payment_proof'] = $proofPath;
-                        }
-                        $oldKb->update($kbUpdate);
+                    $originBranchName = $oldKb->branch ? $oldKb->branch->name : 'Cabang Asal';
+                    $isCrossBranch = ((int) $oldKb->branch_id !== (int) $activeBranchId);
 
-                        $kbPayable = round((float) $oldKb->effective_payable_amount, 2);
-                        if ($kbPayable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $oldKb->business_id, (int) $oldKb->id)) {
-                            $kbDesc = 'Pelunasan Kasbon (Sekalian Trip ' . $tripCode . ') #' . str_pad($oldKb->id, 6, '0', STR_PAD_LEFT)
-                                . ' (' . ($oldKb->customer->name ?? 'Pelanggan') . ')';
-                            if ($isCrossBranch) {
-                                $kbDesc .= ' [Asal: ' . $originBranchName . ']';
-                            }
-                            if (!empty($orderNote)) {
-                                $kbDesc .= ' - ' . $orderNote;
-                            }
-                            if (!$isCashChosen && $dateMode === 'nota_date') {
-                                $kbDesc .= ' [Koreksi Nota Tgl ' . Carbon::parse($oldKb->transaction_date)->format('d/m/Y') . ']';
-                            }
-
-                            CashFlow::create([
-                                'business_id'    => $oldKb->business_id,
-                                'branch_id'      => $activeBranchId,
-                                'type'           => 'income',
-                                'flow_type'      => 'debt_settlement',
-                                'reference_type' => 'transaction',
-                                'category_id'    => $categoryId,
-                                'payment_method' => $methodSlug,
-                                'funding_source' => $isCashChosen ? 'drawer' : 'owner',
-                                'affects_drawer' => $isCashChosen ? 1 : 0,
-                                'amount'         => $kbPayable,
-                                'description'    => $kbDesc,
-                                'date'           => $kbDate,
-                                'reference_id'   => $oldKb->id,
-                                'created_by'     => Auth::id(),
-                            ]);
-                        }
-
-                        \App\Models\Customer::where('id', $oldKb->customer_id)
-                            ->increment('total_purchases', $oldKb->total_amount);
-
-                        $alreadySettledOldIds[] = $oldKb->id;
-                        $oldKasbonSettledCount++;
-                        $oldKasbonSettledAmount = round($oldKasbonSettledAmount + $kbPayable, 2);
+                    $kbNotePrefix = "[Pelunasan Sekalian Pengiriman {$tripCode} di {$activeBranchName}";
+                    if ($isCrossBranch) {
+                        $kbNotePrefix .= " (Nota Asal: {$originBranchName})";
                     }
+                    if ($from1 > 0.001 && $from2 > 0.001) {
+                        $kbNotePrefix .= ' - Split: ' . strtoupper($methodSlug) . ' Rp ' . number_format($from1, 0, ',', '.')
+                            . ' + ' . strtoupper($splitMethodSlug) . ' Rp ' . number_format($from2, 0, ',', '.');
+                    }
+                    if (!empty($orderNote)) {
+                        $kbNotePrefix .= " - {$orderNote}";
+                    }
+                    $kbNotePrefix .= ']';
+
+                    $kbDesc = 'Pelunasan Kasbon (Sekalian Trip ' . $tripCode . ') #' . str_pad($oldKb->id, 6, '0', STR_PAD_LEFT)
+                        . ' (' . ($oldKb->customer->name ?? 'Pelanggan') . ')';
+                    if ($isCrossBranch) {
+                        $kbDesc .= ' [Asal: ' . $originBranchName . ']';
+                    }
+                    if (!empty($orderNote)) {
+                        $kbDesc .= ' - ' . $orderNote;
+                    }
+
+                    $this->settleDeliveryTransactionWithBuckets(
+                        $oldKb,
+                        $businessId,
+                        $activeBranchId,
+                        $categoryId,
+                        $methodSlug,
+                        $splitMethodSlug,
+                        $from1,
+                        $from2,
+                        $dateMode,
+                        $proofPath,
+                        $splitProofPath,
+                        $kbNotePrefix,
+                        $kbDesc,
+                        false
+                    );
+
+                    \App\Models\Customer::where('id', $oldKb->customer_id)
+                        ->increment('total_purchases', $oldKb->total_amount);
+
+                    $alreadySettledOldIds[] = $oldKb->id;
+                    $oldKasbonSettledCount++;
+                    $oldKasbonSettledAmount = round($oldKasbonSettledAmount + $kbPayable, 2);
                 }
 
                 // 2B. Update & Catat Order Pengiriman Saat Ini
@@ -839,62 +858,40 @@ class TransactionController extends Controller
                     $wasAlreadyPaid = ($transaction->payment_status === 'paid');
                     $paidCount++;
 
-                    $settlementDate = (!$isCashChosen && $dateMode === 'nota_date')
-                        ? Carbon::parse($transaction->transaction_date)->startOfDay()
-                        : now();
+                    $payable = round((float) $transaction->effective_payable_amount, 2);
+                    $from1 = round(min($payable, $rem1), 2);
+                    $rem1 = max(0.0, round($rem1 - $from1, 2));
+                    $from2 = round($payable - $from1, 2);
+                    $rem2 = max(0.0, round($rem2 - $from2, 2));
 
-                    \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
-                        (int) $transaction->business_id,
-                        $activeBranchId ? (int) $activeBranchId : null,
-                        $settlementDate
-                    );
-
-                    $updateData = [
-                        'payment_method'            => $methodSlug,
-                        'initial_payment_method'    => $transaction->initial_payment_method ?: ($transaction->payment_method ?: 'kasbon'),
-                        'settlement_payment_method' => $methodSlug,
-                        'settled_at'                => now(),
-                        'payment_status'            => 'paid',
-                        'order_status'              => 'delivered',
-                        'delivery_status'           => 'delivered',
-                        'delivered_at'              => now(),
-                    ];
-                    if ($proofPath) {
-                        $updateData['payment_proof'] = $proofPath;
+                    $txNoteAppend = $orderNote ?: '';
+                    if ($from1 > 0.001 && $from2 > 0.001) {
+                        $splitTag = '[Split: ' . strtoupper($methodSlug) . ' Rp ' . number_format($from1, 0, ',', '.')
+                            . ' + ' . strtoupper($splitMethodSlug) . ' Rp ' . number_format($from2, 0, ',', '.') . ']';
+                        $txNoteAppend = trim($txNoteAppend !== '' ? $txNoteAppend . ' ' . $splitTag : $splitTag);
                     }
-                    if (!empty($orderNote)) {
-                        $updateData['notes'] = ($transaction->notes ? $transaction->notes . ' | ' : '') . $orderNote;
-                    }
-                    $transaction->update($updateData);
 
                     $desc = 'Pelunasan Pengiriman ' . $tripCode . ' #' . str_pad($transaction->id, 6, '0', STR_PAD_LEFT) . ' (' . ($transaction->customer->name ?? 'Pelanggan Umum') . ')';
                     if (!empty($orderNote)) {
                         $desc .= ' - ' . $orderNote;
                     }
-                    if (!$isCashChosen && $dateMode === 'nota_date') {
-                        $desc .= ' [Koreksi Nota Tgl ' . Carbon::parse($transaction->transaction_date)->format('d/m/Y') . ']';
-                    }
 
-                    $payable = round((float) $transaction->effective_payable_amount, 2);
-
-                    if (!$wasAlreadyPaid && $payable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $transaction->business_id, (int) $transaction->id)) {
-                        CashFlow::create([
-                            'business_id'    => $transaction->business_id,
-                            'branch_id'      => $activeBranchId,
-                            'type'           => 'income',
-                            'flow_type'      => 'debt_settlement',
-                            'reference_type' => 'transaction',
-                            'category_id'    => $categoryId,
-                            'payment_method' => $methodSlug,
-                            'funding_source' => $isCashChosen ? 'drawer' : 'owner',
-                            'affects_drawer' => $isCashChosen ? 1 : 0,
-                            'amount'         => $payable,
-                            'description'    => $desc,
-                            'date'           => $settlementDate,
-                            'reference_id'   => $transaction->id,
-                            'created_by'     => Auth::id(),
-                        ]);
-                    }
+                    $this->settleDeliveryTransactionWithBuckets(
+                        $transaction,
+                        $businessId,
+                        $activeBranchId,
+                        $categoryId,
+                        $methodSlug,
+                        $splitMethodSlug,
+                        $from1,
+                        $from2,
+                        $dateMode,
+                        $proofPath,
+                        $splitProofPath,
+                        $txNoteAppend,
+                        $desc,
+                        true
+                    );
 
                     if (!$wasAlreadyPaid && $transaction->customer_id) {
                         \App\Models\Customer::where('id', $transaction->customer_id)
@@ -920,21 +917,46 @@ class TransactionController extends Controller
 
                 // 2C. Input Deposit kelebihan bayar pengiriman jika ada sisa setelah pelunasan
                 if ($depositAmount > 0 && $transaction->customer_id) {
-                    $depDate = (!$isCashChosen && $dateMode === 'nota_date')
-                        ? Carbon::parse($transaction->transaction_date)->startOfDay()
-                        : now();
+                    $depFrom1 = round(min($depositAmount, $rem1), 2);
+                    $rem1 = max(0.0, round($rem1 - $depFrom1, 2));
+                    $depFrom2 = round($depositAmount - $depFrom1, 2);
 
-                    CustomerDepositService::addDeposit(
-                        $businessId,
-                        $activeBranchId,
-                        $transaction->customer_id,
-                        $depositAmount,
-                        $methodSlug,
-                        $transaction->id,
-                        "Deposit kelebihan bayar pengiriman {$tripCode} #{$transaction->id}",
-                        Auth::id(),
-                        $depDate
-                    );
+                    if ($depFrom1 > 0.001) {
+                        $depDate1 = ($methodSlug !== 'cash' && $dateMode === 'nota_date')
+                            ? Carbon::parse($transaction->transaction_date)->startOfDay()
+                            : now();
+
+                        CustomerDepositService::addDeposit(
+                            $businessId,
+                            $activeBranchId,
+                            $transaction->customer_id,
+                            $depFrom1,
+                            $methodSlug,
+                            $transaction->id,
+                            "Deposit kelebihan bayar pengiriman {$tripCode} #{$transaction->id}",
+                            Auth::id(),
+                            $depDate1
+                        );
+                    }
+
+                    if ($depFrom2 > 0.001 && $splitMethodSlug !== '') {
+                        $depDate2 = ($splitMethodSlug !== 'cash' && $dateMode === 'nota_date')
+                            ? Carbon::parse($transaction->transaction_date)->startOfDay()
+                            : now();
+
+                        CustomerDepositService::addDeposit(
+                            $businessId,
+                            $activeBranchId,
+                            $transaction->customer_id,
+                            $depFrom2,
+                            $splitMethodSlug,
+                            $transaction->id,
+                            "Deposit kelebihan bayar pengiriman {$tripCode} #{$transaction->id}",
+                            Auth::id(),
+                            $depDate2
+                        );
+                    }
+
                     $newDepositTotal = round($newDepositTotal + $depositAmount, 2);
                 }
             }
@@ -1020,5 +1042,190 @@ class TransactionController extends Controller
                   ->orWhere('flow_type', '!=', 'customer_deposit');
             })
             ->exists();
+    }
+
+    /**
+     * Melunasi satu transaksi (kasbon lama atau order trip) dengan satu metode
+     * atau split payment (2 metode berbeda) tanpa melanggar invarian CashFlow tunggal per transaksi.
+     */
+    private function settleDeliveryTransactionWithBuckets(
+        Transaction $tx,
+        int $businessId,
+        ?int $activeBranchId,
+        int $categoryId,
+        string $method1,
+        string $method2,
+        float $from1,
+        float $from2,
+        string $dateMode,
+        ?string $proofPath1,
+        ?string $proofPath2,
+        string $noteAppend,
+        string $descBase,
+        bool $markDelivered
+    ): void {
+        $wasAlreadyPaid = ($tx->payment_status === 'paid');
+        $isSplitTx = ($from1 > 0.001 && $from2 > 0.001 && $method2 !== '');
+
+        if (!$isSplitTx) {
+            $effectiveMethod = ($from1 <= 0.001 && $method2 !== '') ? $method2 : $method1;
+            $isCash = $effectiveMethod === 'cash';
+            $settlementDate = (!$isCash && $dateMode === 'nota_date')
+                ? Carbon::parse($tx->transaction_date)->startOfDay()
+                : now();
+
+            \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
+                (int) $tx->business_id,
+                $activeBranchId ? (int) $activeBranchId : null,
+                $settlementDate
+            );
+
+            $updateData = [
+                'payment_status'            => 'paid',
+                'initial_payment_method'    => $tx->initial_payment_method ?: ($tx->payment_method ?: 'kasbon'),
+                'settlement_payment_method' => $effectiveMethod,
+                'settled_at'                => now(),
+                'payment_method'            => $effectiveMethod,
+            ];
+            if ($markDelivered) {
+                $updateData['order_status'] = 'delivered';
+                $updateData['delivery_status'] = 'delivered';
+                $updateData['delivered_at'] = now();
+            }
+            $chosenProof = ($effectiveMethod === $method2 && $proofPath2) ? $proofPath2 : ($proofPath1 ?: $proofPath2);
+            if ($chosenProof) {
+                $updateData['payment_proof'] = $chosenProof;
+            }
+            if ($noteAppend !== '') {
+                $updateData['notes'] = ($tx->notes ? $tx->notes . ' | ' : '') . $noteAppend;
+            }
+            $tx->update($updateData);
+
+            $payable = round((float) $tx->effective_payable_amount, 2);
+            if (!$wasAlreadyPaid && $payable > 0 && !$this->hasNonDepositIncomeCashFlow((int) $tx->business_id, (int) $tx->id)) {
+                $desc = $descBase;
+                if (!$isCash && $dateMode === 'nota_date') {
+                    $desc .= ' [Koreksi Nota Tgl ' . Carbon::parse($tx->transaction_date)->format('d/m/Y') . ']';
+                }
+
+                CashFlow::create([
+                    'business_id'    => $tx->business_id,
+                    'branch_id'      => $activeBranchId,
+                    'type'           => 'income',
+                    'flow_type'      => 'debt_settlement',
+                    'reference_type' => 'transaction',
+                    'category_id'    => $categoryId,
+                    'payment_method' => $effectiveMethod,
+                    'funding_source' => $isCash ? 'drawer' : 'owner',
+                    'affects_drawer' => $isCash ? 1 : 0,
+                    'amount'         => $payable,
+                    'description'    => $desc,
+                    'date'           => $settlementDate,
+                    'reference_id'   => $tx->id,
+                    'created_by'     => Auth::id(),
+                ]);
+            }
+
+            return;
+        }
+
+        // Split payment pada 1 nota: porsi $from1 ($method1) dicatat via Deposit -> langsung dipakai melunasi sebagian nota,
+        // lalu sisa $from2 ($method2) dicatat sebagai 1 baris CashFlow debt_settlement.
+        $isCash1 = $method1 === 'cash';
+        $isCash2 = $method2 === 'cash';
+        $date1 = (!$isCash1 && $dateMode === 'nota_date')
+            ? Carbon::parse($tx->transaction_date)->startOfDay()
+            : now();
+        $date2 = (!$isCash2 && $dateMode === 'nota_date')
+            ? Carbon::parse($tx->transaction_date)->startOfDay()
+            : now();
+
+        \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
+            (int) $tx->business_id,
+            $activeBranchId ? (int) $activeBranchId : null,
+            $date1
+        );
+        \App\Services\Accounting\AccountingPeriodGuard::ensurePeriodOpen(
+            (int) $tx->business_id,
+            $activeBranchId ? (int) $activeBranchId : null,
+            $date2
+        );
+
+        $newDepositUsed = round((float) ($tx->deposit_used ?? 0.0), 2);
+        $newNetPayable = round((float) $tx->effective_payable_amount, 2);
+
+        if (!$wasAlreadyPaid && !$this->hasNonDepositIncomeCashFlow((int) $tx->business_id, (int) $tx->id)) {
+            CustomerDepositService::addDeposit(
+                $businessId,
+                $activeBranchId,
+                (int) $tx->customer_id,
+                $from1,
+                $method1,
+                $tx->id,
+                'Split payment (' . strtoupper($method1) . ') pelunasan #' . $tx->id,
+                Auth::id(),
+                $date1
+            );
+
+            $actualUsed = CustomerDepositService::useDeposit(
+                $businessId,
+                $activeBranchId,
+                (int) $tx->customer_id,
+                $from1,
+                $tx->id,
+                Auth::id(),
+                'Pelunasan Split Payment (' . strtoupper($method1) . ') #' . str_pad($tx->id, 6, '0', STR_PAD_LEFT)
+            );
+
+            $newDepositUsed = round($newDepositUsed + $actualUsed, 2);
+            $newNetPayable = max(0.0, round((float) $tx->total_amount - $newDepositUsed, 2));
+
+            $desc = $descBase . ' [Split ' . strtoupper($method1) . ' + ' . strtoupper($method2) . ']';
+            if (!$isCash2 && $dateMode === 'nota_date') {
+                $desc .= ' [Koreksi Nota Tgl ' . Carbon::parse($tx->transaction_date)->format('d/m/Y') . ']';
+            }
+
+            if ($from2 > 0.001) {
+                CashFlow::create([
+                    'business_id'    => $tx->business_id,
+                    'branch_id'      => $activeBranchId,
+                    'type'           => 'income',
+                    'flow_type'      => 'debt_settlement',
+                    'reference_type' => 'transaction',
+                    'category_id'    => $categoryId,
+                    'payment_method' => $method2,
+                    'funding_source' => $isCash2 ? 'drawer' : 'owner',
+                    'affects_drawer' => $isCash2 ? 1 : 0,
+                    'amount'         => $from2,
+                    'description'    => $desc,
+                    'date'           => $date2,
+                    'reference_id'   => $tx->id,
+                    'created_by'     => Auth::id(),
+                ]);
+            }
+        }
+
+        $updateData = [
+            'deposit_used'              => $newDepositUsed,
+            'net_payable_amount'        => $newNetPayable,
+            'payment_status'            => 'paid',
+            'initial_payment_method'    => $tx->initial_payment_method ?: ($tx->payment_method ?: 'kasbon'),
+            'settlement_payment_method' => $method2,
+            'settled_at'                => now(),
+            'payment_method'            => $method2,
+        ];
+        if ($markDelivered) {
+            $updateData['order_status'] = 'delivered';
+            $updateData['delivery_status'] = 'delivered';
+            $updateData['delivered_at'] = now();
+        }
+        $chosenProof = $proofPath2 ?: $proofPath1;
+        if ($chosenProof) {
+            $updateData['payment_proof'] = $chosenProof;
+        }
+        if ($noteAppend !== '') {
+            $updateData['notes'] = ($tx->notes ? $tx->notes . ' | ' : '') . $noteAppend;
+        }
+        $tx->update($updateData);
     }
 }

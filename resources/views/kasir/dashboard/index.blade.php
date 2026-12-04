@@ -1928,6 +1928,23 @@
                                             *Wajib lampirkan 1 screenshot bukti transfer pelanggan (berlaku untuk order ini, kasbon lama &amp; deposit jika ada).
                                         </div>
                                     </div>
+
+                                    {{-- Upload Bukti Pembayaran Metode ke-2 (Split Payment Non-Tunai) --}}
+                                    <div class="kd-settle-proof-box mt-2 d-none" id="trip_proof_split_wrap_{{ $trx->id }}">
+                                        <label for="trip_proof_split_{{ $trx->id }}" class="small fw-bold text-dark mb-1 d-flex justify-content-between align-items-center flex-wrap gap-1">
+                                            <span><i class="fab fa-whatsapp text-success me-1"></i> Bukti Transfer Metode ke-2 (<span id="trip_proof_split_label_{{ $trx->id }}">NON-TUNAI</span>):</span>
+                                            <span id="trip_proof_split_badge_{{ $trx->id }}"><span class="badge bg-danger text-white"><i class="fas fa-asterisk me-1"></i>WAJIB UPLOAD</span></span>
+                                        </label>
+                                        <input type="file"
+                                               name="payment_proofs_split[{{ $trx->id }}]"
+                                               id="trip_proof_split_{{ $trx->id }}"
+                                               class="form-control form-control-sm kd-settle-proof-split-inp border-danger border-2"
+                                               data-trx-id="{{ $trx->id }}"
+                                               accept="image/*">
+                                        <div id="trip_proof_split_help_{{ $trx->id }}" class="text-danger fw-semibold mt-1" style="font-size: 0.74rem;">
+                                            *Wajib lampirkan screenshot bukti transfer untuk metode pembayaran ke-2.
+                                        </div>
+                                    </div>
                                 @endif
                             </div>
                         </div>
@@ -2085,6 +2102,65 @@
                                         <small id="driver_help_{{ $trx->id }}" class="text-muted d-block mt-1" style="font-size: 0.82rem;">
                                             Ketik total uang yang diserahkan pelanggan / driver
                                         </small>
+                                    </div>
+                                </div>
+
+                                {{-- Bayar Campur / Split Payment (2 Metode) --}}
+                                <div class="mt-3 p-2 rounded border bg-white" id="split_box_{{ $trx->id }}">
+                                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                        <div class="form-check form-switch mb-0">
+                                            <input type="hidden" name="split_enabled[{{ $trx->id }}]" id="split_enabled_{{ $trx->id }}" value="0">
+                                            <input class="form-check-input kd-settle-split-toggle"
+                                                   type="checkbox"
+                                                   role="switch"
+                                                   id="split_toggle_{{ $trx->id }}"
+                                                   data-trx-id="{{ $trx->id }}">
+                                            <label class="form-check-label fw-bold small" for="split_toggle_{{ $trx->id }}" style="color: #0f766e;">
+                                                <i class="fas fa-random me-1"></i> Bayar Campur / Split Payment (2 Metode)
+                                            </label>
+                                        </div>
+                                        <span class="small text-muted" style="font-size: 0.76rem;">
+                                            Aktifkan jika pelanggan bayar sebagian pakai DANA/Transfer &amp; sisanya Cash
+                                        </span>
+                                    </div>
+
+                                    <div class="row g-2 mt-2 pt-2 border-top d-none" id="split_panel_{{ $trx->id }}">
+                                        <div class="col-md-5">
+                                            <label for="split_method_{{ $trx->id }}" class="form-label small fw-semibold text-muted mb-1">Metode Pembayaran ke-2</label>
+                                            <select name="split_methods[{{ $trx->id }}]"
+                                                    id="split_method_{{ $trx->id }}"
+                                                    class="form-select kd-settle-split-method"
+                                                    data-trx-id="{{ $trx->id }}">
+                                                @foreach($methodOptions as $opt)
+                                                    <option value="{{ $opt['slug'] }}" data-label="{{ $opt['label'] }}">
+                                                        {{ $opt['label'] }}
+                                                    </option>
+                                                @endforeach
+                                            </select>
+                                        </div>
+                                        <div class="col-md-7">
+                                            <label for="split_amount_disp_{{ $trx->id }}" class="form-label small fw-semibold text-muted mb-1">Nominal Metode ke-2</label>
+                                            <div class="input-group">
+                                                <span class="input-group-text bg-white fw-bold" style="color: #0f766e;">Rp</span>
+                                                <input type="hidden" name="split_amounts[{{ $trx->id }}]" id="split_amount_{{ $trx->id }}" value="0">
+                                                <input type="text"
+                                                       inputmode="numeric"
+                                                       pattern="[0-9]*"
+                                                       enterkeyhint="done"
+                                                       autocomplete="off"
+                                                       class="form-control fw-bold kasir-num kd-settle-split-input"
+                                                       id="split_amount_disp_{{ $trx->id }}"
+                                                       data-trx-id="{{ $trx->id }}"
+                                                       placeholder="0">
+                                                <button type="button"
+                                                        class="btn btn-outline-teal fw-semibold kd-settle-split-fill-btn"
+                                                        style="border-color: #0d9488; color: #0f766e;"
+                                                        data-trx-id="{{ $trx->id }}"
+                                                        title="Isi otomatis sisa kekurangan tagihan">
+                                                    Isi Sisa
+                                                </button>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
 
@@ -4090,6 +4166,105 @@ $modalId = 'modalGroup_' . $groupKey;
         }
     }
 
+    function syncTripSplitProofUi(trxId) {
+        const splitWrap = document.getElementById('trip_proof_split_wrap_' + trxId);
+        const splitInpFile = document.getElementById('trip_proof_split_' + trxId);
+        const splitBadge = document.getElementById('trip_proof_split_badge_' + trxId);
+        const splitHelp = document.getElementById('trip_proof_split_help_' + trxId);
+        const splitLbl = document.getElementById('trip_proof_split_label_' + trxId);
+        const splitEnabledInp = document.getElementById('split_enabled_' + trxId);
+        const splitMethodSel = document.getElementById('split_method_' + trxId);
+        const splitAmtInp = document.getElementById('split_amount_' + trxId);
+        const paySel = document.getElementById('pay_sel_' + trxId);
+        if (!splitWrap) return;
+
+        const isSplit = splitEnabledInp && splitEnabledInp.value === '1';
+        const splitAmt = splitAmtInp ? parseFloat(splitAmtInp.value || '0') : 0;
+        const primarySlug = paySel ? (paySel.value || '').toLowerCase() : '';
+        const splitSlug = splitMethodSel ? (splitMethodSel.value || '').toLowerCase() : '';
+        const isSplitNonCash = isSplit && splitAmt > 0 && primarySlug !== 'kasbon'
+            && splitSlug && splitSlug !== 'cash' && splitSlug !== 'kasbon' && splitSlug !== 'deposit'
+            && splitSlug !== primarySlug;
+
+        splitWrap.classList.toggle('d-none', !isSplitNonCash);
+        if (!isSplitNonCash) {
+            if (splitInpFile) {
+                splitInpFile.removeAttribute('required');
+                splitInpFile.classList.remove('border-danger', 'border-success', 'border-2');
+            }
+            return;
+        }
+
+        if (splitLbl && splitMethodSel) {
+            const opt = splitMethodSel.options[splitMethodSel.selectedIndex];
+            splitLbl.textContent = (opt ? opt.text : splitSlug).toUpperCase();
+        }
+
+        const hasFile = !!(splitInpFile && splitInpFile.files && splitInpFile.files.length > 0);
+        if (splitInpFile) {
+            splitInpFile.setAttribute('required', 'required');
+            splitInpFile.classList.toggle('border-success', hasFile);
+            splitInpFile.classList.toggle('border-danger', !hasFile);
+            splitInpFile.classList.add('border-2');
+        }
+        if (splitBadge) {
+            splitBadge.innerHTML = hasFile
+                ? '<span class="badge bg-success text-white"><i class="fas fa-check me-1"></i>Bukti Terlampir</span>'
+                : '<span class="badge bg-danger text-white"><i class="fas fa-asterisk me-1"></i>WAJIB UPLOAD</span>';
+        }
+        if (splitHelp) {
+            if (hasFile) {
+                splitHelp.className = 'text-success fw-semibold mt-1';
+                splitHelp.innerHTML = '<i class="fas fa-check-circle me-1"></i>Bukti metode ke-2 siap diunggah: ' + splitInpFile.files[0].name;
+            } else {
+                splitHelp.className = 'text-danger fw-semibold mt-1';
+                splitHelp.innerHTML = '*Wajib lampirkan screenshot bukti transfer untuk metode pembayaran ke-2.';
+            }
+        }
+    }
+
+    function resetTripSplitState(trxId) {
+        const splitToggle = document.getElementById('split_toggle_' + trxId);
+        const splitEnabledInp = document.getElementById('split_enabled_' + trxId);
+        const splitPanel = document.getElementById('split_panel_' + trxId);
+        const splitAmtDisp = document.getElementById('split_amount_disp_' + trxId);
+        const splitAmtInp = document.getElementById('split_amount_' + trxId);
+        const splitFileInp = document.getElementById('trip_proof_split_' + trxId);
+
+        if (splitToggle) splitToggle.checked = false;
+        if (splitEnabledInp) splitEnabledInp.value = '0';
+        if (splitPanel) splitPanel.classList.add('d-none');
+        if (splitAmtDisp) splitAmtDisp.value = '';
+        if (splitAmtInp) splitAmtInp.value = '0';
+        if (splitFileInp) splitFileInp.value = '';
+        syncTripSplitProofUi(trxId);
+    }
+
+    function syncSplitMethodOptions(trxId) {
+        const paySel = document.getElementById('pay_sel_' + trxId);
+        const splitMethodSel = document.getElementById('split_method_' + trxId);
+        if (!paySel || !splitMethodSel) return;
+
+        const primarySlug = (paySel.value || '').toLowerCase();
+        let firstValid = '';
+        let currentStillValid = false;
+
+        Array.from(splitMethodSel.options).forEach(function(opt) {
+            const disabled = (opt.value.toLowerCase() === primarySlug);
+            opt.disabled = disabled;
+            if (!disabled) {
+                if (!firstValid) firstValid = opt.value;
+                if (opt.value === splitMethodSel.value) currentStillValid = true;
+            }
+        });
+
+        if (!currentStillValid && firstValid) {
+            // Default ke Cash jika metode utama bukan Cash
+            const cashOpt = Array.from(splitMethodSel.options).find(o => !o.disabled && o.value === 'cash');
+            splitMethodSel.value = cashOpt ? 'cash' : firstValid;
+        }
+    }
+
     window.toggleTripDepositPanel = function(trxId) {
         const panel = document.getElementById('deposit_panel_' + trxId);
         const btn = document.getElementById('btn_dep_' + trxId);
@@ -4129,6 +4304,7 @@ $modalId = 'modalGroup_' . $groupKey;
                 driverInput.blur();
                 driverInput.value = '';
             }
+            resetTripSplitState(trxId);
             if (depositInput) depositInput.value = 0;
             if (orderSettledInput) {
                 orderSettledInput.value = (paySel && paySel.value === 'kasbon') ? '0' : '1';
@@ -4186,8 +4362,16 @@ $modalId = 'modalGroup_' . $groupKey;
         const payable = parseFloat(card.getAttribute('data-payable') || (driverInput ? driverInput.getAttribute('data-payable') : '0') || '0');
         const saldoAwal = parseFloat(card.getAttribute('data-deposit-bal') || (driverInput ? driverInput.getAttribute('data-deposit-bal') : '0') || '0');
         const rawTrimmed = driverInput ? driverInput.value.replace(/[^0-9]/g, '') : '';
+        const primaryMoney = rawTrimmed ? parseFloat(rawTrimmed) : 0;
 
-        if (!rawTrimmed) {
+        const splitEnabledInp = document.getElementById('split_enabled_' + trxId);
+        const splitAmtInp = document.getElementById('split_amount_' + trxId);
+        const splitMethodSel = document.getElementById('split_method_' + trxId);
+        const isSplitActive = !!(splitEnabledInp && splitEnabledInp.value === '1');
+        const splitMoney = isSplitActive && splitAmtInp ? parseFloat(splitAmtInp.value || '0') : 0;
+        const totalEnteredMoney = Math.round((primaryMoney + splitMoney) * 100) / 100;
+
+        if (totalEnteredMoney <= 0) {
             if (orderSettledInput) orderSettledInput.value = '1';
             if (depositInput) depositInput.value = 0;
 
@@ -4228,11 +4412,12 @@ $modalId = 'modalGroup_' . $groupKey;
                 }
             }
             syncTripProofUi(trxId);
+            syncTripSplitProofUi(trxId);
             return;
         }
 
         // Alokasi FIFO Oldest-First: (1) Kasbon Sebelumnya -> (2) Order Ini -> (3) Deposit Pelanggan
-        const driverMoney = parseFloat(rawTrimmed);
+        const driverMoney = totalEnteredMoney;
         let remaining = driverMoney;
         let oldSettledCount = 0;
         let oldSettledSum = 0;
@@ -4308,6 +4493,7 @@ $modalId = 'modalGroup_' . $groupKey;
                         <div class="kd-settle-dep-box">
                             <span class="kd-settle-dep-label">Total Uang Masuk</span>
                             <div class="kd-settle-dep-val text-dark kasir-num">Rp ${formatRupiahVal(driverMoney)}</div>
+                            ${(isSplitActive && splitMoney > 0) ? `<div class="small text-muted kasir-num" style="font-size: 0.72rem;">${(paySel && paySel.options[paySel.selectedIndex] ? paySel.options[paySel.selectedIndex].text : 'Metode 1')} Rp ${formatRupiahVal(primaryMoney)} + ${(splitMethodSel && splitMethodSel.options[splitMethodSel.selectedIndex] ? splitMethodSel.options[splitMethodSel.selectedIndex].text : 'Metode 2')} Rp ${formatRupiahVal(splitMoney)}</div>` : ''}
                         </div>
                     </div>
                     ${warnHtml}
@@ -4341,6 +4527,7 @@ $modalId = 'modalGroup_' . $groupKey;
         }
 
         syncTripProofUi(trxId);
+        syncTripSplitProofUi(trxId);
     };
     window.calcTripDeposit = window.calcTripAllocation;
 
@@ -4397,6 +4584,7 @@ $modalId = 'modalGroup_' . $groupKey;
                 driverInput.blur();
                 driverInput.value = '';
             }
+            resetTripSplitState(trxId);
             if (depositInput) depositInput.value = 0;
             if (orderSettledInput) orderSettledInput.value = '0';
             if (summaryEl) summaryEl.innerHTML = '';
@@ -4422,6 +4610,7 @@ $modalId = 'modalGroup_' . $groupKey;
             updateKeyboardCompactState(null);
         } else {
             if (btnDep) btnDep.classList.remove('d-none');
+            syncSplitMethodOptions(trxId);
             calcTripAllocation(trxId);
         }
     };
@@ -4506,19 +4695,48 @@ $modalId = 'modalGroup_' . $groupKey;
 
             const cardMoney = Math.round((orderPaid + cardOldSum + depAmt) * 100) / 100;
 
-            if (slug === 'cash') {
-                cashTotal = Math.round((cashTotal + cardMoney) * 100) / 100;
-            } else {
-                const selectedOpt = paySel.options[paySel.selectedIndex];
-                const label = selectedOpt ? (selectedOpt.getAttribute('data-label') || selectedOpt.text) : slug.toUpperCase();
-                if (!nonCashTotals[slug]) {
-                    nonCashTotals[slug] = { label: label, total: 0 };
-                }
-                nonCashTotals[slug].total = Math.round((nonCashTotals[slug].total + cardMoney) * 100) / 100;
+            const splitEnabledInp = document.getElementById('split_enabled_' + trxId);
+            const splitMethodSel = document.getElementById('split_method_' + trxId);
+            const splitAmtInp = document.getElementById('split_amount_' + trxId);
+            const isSplit = !!(splitEnabledInp && splitEnabledInp.value === '1');
+            const splitSlug = splitMethodSel ? (splitMethodSel.value || '').toLowerCase() : '';
+            const rawSplitAmt = isSplit && splitAmtInp ? parseFloat(splitAmtInp.value || '0') : 0;
+            const splitUsed = (isSplit && rawSplitAmt > 0 && splitSlug && splitSlug !== slug)
+                ? Math.min(cardMoney, Math.round(rawSplitAmt * 100) / 100)
+                : 0;
+            const primaryUsed = Math.max(0, Math.round((cardMoney - splitUsed) * 100) / 100);
 
-                if (cardMoney > 0) {
+            if (primaryUsed > 0) {
+                if (slug === 'cash') {
+                    cashTotal = Math.round((cashTotal + primaryUsed) * 100) / 100;
+                } else {
+                    const selectedOpt = paySel.options[paySel.selectedIndex];
+                    const label = selectedOpt ? (selectedOpt.getAttribute('data-label') || selectedOpt.text) : slug.toUpperCase();
+                    if (!nonCashTotals[slug]) {
+                        nonCashTotals[slug] = { label: label, total: 0 };
+                    }
+                    nonCashTotals[slug].total = Math.round((nonCashTotals[slug].total + primaryUsed) * 100) / 100;
+
                     const proofInp = document.getElementById('trip_proof_' + trxId);
                     if (!proofInp || !proofInp.files || proofInp.files.length === 0) {
+                        missingProofCount++;
+                    }
+                }
+            }
+
+            if (splitUsed > 0) {
+                if (splitSlug === 'cash') {
+                    cashTotal = Math.round((cashTotal + splitUsed) * 100) / 100;
+                } else {
+                    const splitOpt = splitMethodSel ? splitMethodSel.options[splitMethodSel.selectedIndex] : null;
+                    const splitLabel = splitOpt ? (splitOpt.getAttribute('data-label') || splitOpt.text) : splitSlug.toUpperCase();
+                    if (!nonCashTotals[splitSlug]) {
+                        nonCashTotals[splitSlug] = { label: splitLabel, total: 0 };
+                    }
+                    nonCashTotals[splitSlug].total = Math.round((nonCashTotals[splitSlug].total + splitUsed) * 100) / 100;
+
+                    const splitProofInp = document.getElementById('trip_proof_split_' + trxId);
+                    if (!splitProofInp || !splitProofInp.files || splitProofInp.files.length === 0) {
                         missingProofCount++;
                     }
                 }
@@ -4730,6 +4948,24 @@ $modalId = 'modalGroup_' . $groupKey;
             return;
         }
 
+        // 6b. Tombol "Isi Sisa" untuk Nominal Metode ke-2 (Split Payment)
+        const splitFillBtn = e.target.closest('.kd-settle-split-fill-btn');
+        if (splitFillBtn) {
+            const trxId = splitFillBtn.getAttribute('data-trx-id');
+            const driverInput = document.getElementById('driver_money_' + trxId);
+            const splitDisp = document.getElementById('split_amount_disp_' + trxId);
+            const card = document.getElementById('settle_card_' + trxId);
+            if (driverInput && splitDisp && card) {
+                const payable = parseFloat(card.getAttribute('data-payable') || '0');
+                const oldTotal = parseFloat(driverInput.getAttribute('data-old-kasbon-total') || '0');
+                const primaryMoney = parseFloat(driverInput.value.replace(/[^0-9]/g, '') || '0');
+                const sisa = Math.max(0, Math.round((payable + oldTotal - primaryMoney) * 100) / 100);
+                splitDisp.value = sisa > 0 ? formatRupiahVal(sisa) : '0';
+                splitDisp.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            return;
+        }
+
         // 7. Toggle Panel Kelebihan Bayar -> Deposit pada modal Daftar Kasbon
         const bulkDepBtn = e.target.closest('.kd-kasbon-deposit-btn');
         if (bulkDepBtn) {
@@ -4843,6 +5079,48 @@ $modalId = 'modalGroup_' . $groupKey;
             return;
         }
 
+        if (e.target.classList.contains('kd-settle-proof-split-inp')) {
+            const trxId = e.target.getAttribute('data-trx-id');
+            if (trxId) {
+                syncTripSplitProofUi(trxId);
+                recalcTripModalSummary(e.target.closest('.kd-settle-modal'));
+            }
+            return;
+        }
+
+        if (e.target.classList.contains('kd-settle-split-toggle')) {
+            const trxId = e.target.getAttribute('data-trx-id');
+            if (trxId) {
+                const splitEnabledInp = document.getElementById('split_enabled_' + trxId);
+                const splitPanel = document.getElementById('split_panel_' + trxId);
+                const isOn = e.target.checked;
+                if (splitEnabledInp) splitEnabledInp.value = isOn ? '1' : '0';
+                if (splitPanel) splitPanel.classList.toggle('d-none', !isOn);
+                if (isOn) {
+                    syncSplitMethodOptions(trxId);
+                    const disp = document.getElementById('split_amount_disp_' + trxId);
+                    if (disp) disp.focus({ preventScroll: true });
+                } else {
+                    const disp = document.getElementById('split_amount_disp_' + trxId);
+                    const hidden = document.getElementById('split_amount_' + trxId);
+                    if (disp) disp.value = '';
+                    if (hidden) hidden.value = '0';
+                }
+                calcTripAllocation(trxId);
+                recalcTripModalSummary(e.target.closest('.kd-settle-modal'));
+            }
+            return;
+        }
+
+        if (e.target.classList.contains('kd-settle-split-method')) {
+            const trxId = e.target.getAttribute('data-trx-id');
+            if (trxId) {
+                calcTripAllocation(trxId);
+                recalcTripModalSummary(e.target.closest('.kd-settle-modal'));
+            }
+            return;
+        }
+
         const kasbonModal = e.target.closest('.kasbon-bulk-modal');
         if (!kasbonModal) return;
 
@@ -4868,7 +5146,7 @@ $modalId = 'modalGroup_' . $groupKey;
     });
 
     document.addEventListener('input', function(e) {
-        if (e.target.classList.contains('kd-settle-driver-input')) {
+        if (e.target.classList.contains('kd-settle-driver-input') || e.target.classList.contains('kd-settle-split-input')) {
             const inputEl = e.target;
             const trxId = inputEl.getAttribute('data-trx-id');
 
@@ -4892,6 +5170,11 @@ $modalId = 'modalGroup_' . $groupKey;
                     }
                     try { inputEl.setSelectionRange(newPos, newPos); } catch (_) {}
                 }
+            }
+
+            if (inputEl.classList.contains('kd-settle-split-input') && trxId) {
+                const hiddenSplit = document.getElementById('split_amount_' + trxId);
+                if (hiddenSplit) hiddenSplit.value = cleanDigits ? String(parseFloat(cleanDigits)) : '0';
             }
 
             if (trxId) {

@@ -33,6 +33,14 @@ class CompleteDeliveryTripRequest extends FormRequest
             'notes.*'                 => ['nullable', 'string', 'max:255'],
             'payment_proofs'          => ['nullable', 'array'],
             'payment_proofs.*'        => ['nullable', 'file', 'mimes:jpeg,png,jpg,webp', 'max:10240'],
+            'split_enabled'           => ['nullable', 'array'],
+            'split_enabled.*'         => ['nullable', 'in:0,1'],
+            'split_methods'           => ['nullable', 'array'],
+            'split_methods.*'         => ['nullable', 'string', 'max:50'],
+            'split_amounts'           => ['nullable', 'array'],
+            'split_amounts.*'         => ['nullable', 'numeric', 'min:0'],
+            'payment_proofs_split'    => ['nullable', 'array'],
+            'payment_proofs_split.*'  => ['nullable', 'file', 'mimes:jpeg,png,jpg,webp', 'max:10240'],
         ];
     }
 
@@ -47,6 +55,34 @@ class CompleteDeliveryTripRequest extends FormRequest
 
                 foreach ($payments as $trxId => $rawMethod) {
                     $slug = Str::slug((string) $rawMethod);
+                    $isSplit = ((string) $this->input("split_enabled.{$trxId}", '0')) === '1';
+                    $splitMethod = Str::slug((string) $this->input("split_methods.{$trxId}", ''));
+                    $splitAmount = round((float) $this->input("split_amounts.{$trxId}", 0), 2);
+
+                    if ($isSplit && $splitAmount > 0) {
+                        if ($slug === 'kasbon') {
+                            $validator->errors()->add(
+                                "split_amounts.{$trxId}",
+                                'Bayar campur (split payment) tidak dapat digunakan jika metode utama adalah Kasbon.'
+                            );
+                        } elseif ($splitMethod === '' || in_array($splitMethod, ['kasbon', 'deposit'], true)) {
+                            $validator->errors()->add(
+                                "split_methods.{$trxId}",
+                                'Pilih metode pembayaran ke-2 yang valid (Cash, Transfer Bank, atau DANA).'
+                            );
+                        } elseif ($splitMethod === $slug) {
+                            $validator->errors()->add(
+                                "split_methods.{$trxId}",
+                                'Metode pembayaran ke-2 harus berbeda dari metode utama.'
+                            );
+                        } elseif ($splitMethod !== 'cash' && !$this->hasFile("payment_proofs_split.{$trxId}")) {
+                            $validator->errors()->add(
+                                "payment_proofs_split.{$trxId}",
+                                'Bukti pembayaran / transfer WhatsApp wajib diunggah untuk metode ke-2 (' . strtoupper($splitMethod) . ').'
+                            );
+                        }
+                    }
+
                     if (in_array($slug, ['cash', 'kasbon', 'deposit'], true)) {
                         continue;
                     }

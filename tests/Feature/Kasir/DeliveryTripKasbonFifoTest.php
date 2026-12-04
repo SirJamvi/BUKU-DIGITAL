@@ -361,4 +361,63 @@ class DeliveryTripKasbonFifoTest extends TestCase
         $response->assertSee('35.000');
         $response->assertSee('Total Tagih Gabungan');
     }
+
+    public function test_split_payment_dana_20k_and_cash_5k_settles_10k_kasbon_and_15k_trip_order_cleanly(): void
+    {
+        $morningKasbon = $this->createMorningKasbon(10000);
+        $afternoonTrip = $this->createAfternoonTripOrder(15000, 'TRIP-SPLIT-100PINTU');
+        $proof = UploadedFile::fake()->image('dana-20k.jpg', 600, 600);
+
+        $response = $this->actingAs($this->kasir)
+            ->withSession(['active_branch_id' => $this->branch->id])
+            ->post(route('kasir.transactions.completeDeliveryTrip'), [
+                'trip_code'       => 'TRIP-SPLIT-100PINTU',
+                'payments'        => [$afternoonTrip->id => 'dana'],
+                'order_settled'   => [$afternoonTrip->id => '1'],
+                'settled_kasbons' => [$afternoonTrip->id => [$morningKasbon->id]],
+                'deposits'        => [$afternoonTrip->id => 0],
+                'payment_proofs'  => [$afternoonTrip->id => $proof],
+                'split_enabled'   => [$afternoonTrip->id => '1'],
+                'split_methods'   => [$afternoonTrip->id => 'cash'],
+                'split_amounts'   => [$afternoonTrip->id => 5000],
+            ]);
+
+        $response->assertRedirect();
+        $response->assertSessionHas('success');
+
+        $morningKasbon->refresh();
+        $afternoonTrip->refresh();
+        $this->efan->refresh();
+
+        $this->assertEquals('paid', $morningKasbon->payment_status);
+        $this->assertEquals('dana', $morningKasbon->payment_method);
+
+        $this->assertEquals('paid', $afternoonTrip->payment_status);
+        $this->assertEquals('delivered', $afternoonTrip->order_status);
+        $this->assertEquals(10000.0, (float) $afternoonTrip->deposit_used);
+        $this->assertEquals(5000.0, (float) $afternoonTrip->net_payable_amount);
+        $this->assertEquals('cash', $afternoonTrip->payment_method);
+
+        // Saldo deposit bersih harus 0 (10k masuk dari DANA lalu 10k langsung dipakai)
+        $this->assertEquals(0.0, (float) $this->efan->deposit_balance);
+
+        // Total DANA masuk = 20.000 (10k debt_settlement + 10k customer_deposit)
+        $this->assertEquals(
+            20000.0,
+            (float) CashFlow::where('payment_method', 'dana')->where('affects_drawer', 0)->sum('amount')
+        );
+        // Total Cash laci masuk = 5.000 (debt_settlement)
+        $this->assertEquals(
+            5000.0,
+            (float) CashFlow::where('payment_method', 'cash')->where('affects_drawer', 1)->sum('amount')
+        );
+
+        // Invarian A5: masing-masing transaksi hanya memiliki tepat 1 baris CashFlow debt_settlement
+        $this->assertEquals(1, CashFlow::where('flow_type', 'debt_settlement')->where('reference_id', $morningKasbon->id)->count());
+        $this->assertEquals(1, CashFlow::where('flow_type', 'debt_settlement')->where('reference_id', $afternoonTrip->id)->count());
+
+        if ($afternoonTrip->payment_proof) {
+            ProofUploadService::deleteProof($afternoonTrip->payment_proof);
+        }
+    }
 }
