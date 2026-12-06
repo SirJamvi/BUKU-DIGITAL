@@ -20,6 +20,7 @@ class BusinessIntelligenceService
         $context = app(\App\Support\BranchContext::class);
 
         $topCustomers = Customer::where('business_id', $businessId)
+            ->where('customer_type', Customer::TYPE_LOYAL)
             ->orderByDesc('total_purchases')
             ->limit(5)
             ->get();

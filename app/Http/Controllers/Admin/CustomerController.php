@@ -7,6 +7,7 @@ use App\Models\Branch;
 use App\Models\Customer;
 use App\Models\CustomerDepositLog;
 use App\Models\User;
+use App\Services\Admin\CustomerChurnService;
 use App\Services\Admin\CustomerService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -16,10 +17,12 @@ use Illuminate\Http\RedirectResponse;
 class CustomerController extends Controller
 {
     protected CustomerService $customerService;
+    protected CustomerChurnService $churnService;
 
-    public function __construct(CustomerService $customerService)
+    public function __construct(CustomerService $customerService, CustomerChurnService $churnService)
     {
         $this->customerService = $customerService;
+        $this->churnService = $churnService;
     }
 
     public function index(): View
@@ -29,8 +32,11 @@ class CustomerController extends Controller
         
         // [BARU] Ambil data statistik status
         $statusCounts = $this->customerService->getCustomerStatusCounts();
+        $businessId = (int) Auth::user()->business_id;
+        $churnAnalysis = $this->churnService->analyzeBusinessChurn($businessId);
+        $lifecycleTrends = $this->churnService->getCustomerLifecycleTrends($businessId);
         
-        return view('admin.customers.index', compact('customers', 'monthlyStats', 'statusCounts'));
+        return view('admin.customers.index', compact('customers', 'monthlyStats', 'statusCounts', 'churnAnalysis', 'lifecycleTrends'));
     }
 
     public function show(Customer $customer): View
@@ -90,7 +96,10 @@ class CustomerController extends Controller
             'email' => 'nullable|email|max:191',
             'address' => 'nullable|string',
             'status' => 'required|in:active,inactive',
+            'customer_type' => 'nullable|in:loyal,butterfly',
         ]);
+
+        $validatedData['customer_type'] = $validatedData['customer_type'] ?? $customer->customer_type ?? Customer::TYPE_LOYAL;
 
         $this->customerService->updateCustomer($customer, $validatedData);
 

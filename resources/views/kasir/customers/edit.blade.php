@@ -55,6 +55,18 @@
                 :selected="old('status', $customer->status)"
             />
 
+            <div class="mb-3">
+                <x-select
+                    name="customer_type"
+                    label="Tipe Pelanggan"
+                    :options="[
+                        'loyal' => 'Pelanggan Loyal / Tetap (Masuk laporan retensi & loyalitas)',
+                        'butterfly' => 'Pelanggan Butterfly / Lepas (Hanya untuk tracking kasbon/pending)',
+                    ]"
+                    :selected="old('customer_type', $customer->customer_type ?? 'loyal')"
+                />
+            </div>
+
             <div class="d-flex justify-content-end mt-4">
                 <x-button href="{{ route('kasir.customers.index') }}" variant="secondary" class="me-2">Batal</x-button>
                 <x-button type="submit" variant="primary" style="background-color: var(--kasir-accent); border-color: var(--kasir-accent);">

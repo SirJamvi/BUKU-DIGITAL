@@ -10,6 +10,9 @@ class Customer extends Model
 {
     use HasFactory, BelongsToBusiness;
 
+    public const TYPE_LOYAL = 'loyal';
+    public const TYPE_BUTTERFLY = 'butterfly';
+
     protected $fillable = [
         'business_id',
         'name',
@@ -21,6 +24,7 @@ class Customer extends Model
         'loyalty_points',
         'deposit_balance',
         'status',
+        'customer_type',
         'created_by',
     ];
 

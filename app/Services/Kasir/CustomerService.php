@@ -43,6 +43,7 @@ class CustomerService
         $data['business_id'] = Auth::user()->business_id;
         $data['created_by'] = Auth::id();
         $data['join_date'] = now();
+        $data['customer_type'] = $data['customer_type'] ?? Customer::TYPE_LOYAL;
         $customer = Customer::create($data);
 
         // Simpan nomor telepon utama ke customer_phones jika diisi

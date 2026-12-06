@@ -38,6 +38,21 @@
             </div>
 
             <x-input type="email" name="email" label="Alamat Email (Opsional)" placeholder="email@pelanggan.com" />
+
+            <div class="mb-3">
+                <x-select
+                    name="customer_type"
+                    label="Tipe Pelanggan"
+                    :options="[
+                        'loyal' => 'Pelanggan Loyal / Tetap (Masuk laporan retensi & loyalitas)',
+                        'butterfly' => 'Pelanggan Butterfly / Lepas (Hanya untuk tracking kasbon/pending)',
+                    ]"
+                    :selected="old('customer_type', 'loyal')"
+                />
+                <div class="form-text text-muted small">
+                    Pilih <strong>Butterfly</strong> jika pembeli hanya sesekali/tidak tetap namun perlu dicatat namanya untuk tracking kasbon atau pending payment.
+                </div>
+            </div>
             
             <div class="mb-3">
                 <label for="address" class="form-label">Alamat (Opsional)</label>

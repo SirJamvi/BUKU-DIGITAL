@@ -25,6 +25,17 @@
                 required 
             />
 
+            <x-select
+                name="customer_type"
+                label="Tipe Pelanggan"
+                :options="[
+                    'loyal' => 'Pelanggan Loyal / Tetap (Masuk laporan retensi & loyalitas)',
+                    'butterfly' => 'Pelanggan Butterfly / Lepas (Hanya tracking kasbon/pending)',
+                ]"
+                :selected="old('customer_type', $customer->customer_type ?? 'loyal')"
+                required
+            />
+
             <div class="d-flex justify-content-end mt-4">
                 <x-button href="{{ route('admin.customers.index') }}" variant="secondary" class="me-2">Batal</x-button>
                 <x-button type="submit" variant="primary">Simpan Perubahan</x-button>
