@@ -4,9 +4,11 @@ namespace App\Services\Admin;
 
 use App\Models\User;
 use App\Models\Transaction;
+use App\Models\DriverTripConfirmation;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Pagination\LengthAwarePaginator;
 
 class UserService
@@ -245,6 +247,15 @@ class UserService
 
         $driverTransactions = $query->orderBy('transaction_date', 'desc')->get();
 
+        // Batch-load semua konfirmasi berangkat & terpal agar bebas N+1 query
+        $allTripCodes = $driverTransactions->map(function ($t) {
+            return $t->delivery_trip_code ?: ('TRX-' . str_pad((string) $t->id, 6, '0', STR_PAD_LEFT));
+        })->unique()->values()->all();
+
+        $confirmationsMap = (!empty($allTripCodes) && Schema::hasTable('driver_trip_confirmations'))
+            ? DriverTripConfirmation::whereIn('delivery_trip_code', $allTripCodes)->get()->keyBy('delivery_trip_code')
+            : collect();
+
         $driverRecap = [];
         $groupedByDriver = $driverTransactions->groupBy(function ($item) {
             return $item->driver_id ?: ($item->claimed_by_driver_id ?: 'unknown');
@@ -281,6 +292,13 @@ class UserService
 
             // Breakdown rincian per trip / surat jalan
             $tripList = [];
+            $confirmedTripsCount = 0;
+            $onTimeTripsCount = 0;
+            $lateTripsCount = 0;
+            $unconfirmedTripsCount = 0;
+            $tarpaulinUsedCount = 0;
+            $prepMinutesSum = 0;
+
             foreach ($trips as $tripCode => $tripItems) {
                 $tripQty = 0;
                 $tripProductBreakdown = [];
@@ -296,30 +314,75 @@ class UserService
                     }
                 }
 
+                $conf = $confirmationsMap->get($tripCode);
+                $confirmationPayload = null;
+                if ($conf) {
+                    $confirmedTripsCount++;
+                    if ($conf->sla_status === 'late') {
+                        $lateTripsCount++;
+                    } else {
+                        $onTimeTripsCount++;
+                    }
+                    if ($conf->tarpaulin_checked) {
+                        $tarpaulinUsedCount++;
+                    }
+                    $prepMinutesSum += (int) $conf->prep_duration_minutes;
+
+                    $confirmationPayload = [
+                        'confirmed_at'          => $conf->confirmed_at?->setTimezone('Asia/Jakarta')->format('d M Y H:i'),
+                        'confirmed_time'        => $conf->confirmed_at?->setTimezone('Asia/Jakarta')->format('H:i'),
+                        'prep_duration_minutes' => (int) $conf->prep_duration_minutes,
+                        'sla_status'            => $conf->sla_status,
+                        'is_tarpaulin_required' => (bool) $conf->is_tarpaulin_required,
+                        'tarpaulin_checked'     => (bool) $conf->tarpaulin_checked,
+                        'photo_url'             => $conf->photo_url,
+                        'notes'                 => $conf->notes,
+                    ];
+                } else {
+                    $unconfirmedTripsCount++;
+                }
+
                 $tripList[] = [
-                    'trip_code' => $tripCode,
-                    'is_batch' => str_starts_with($tripCode, 'TRIP-'),
-                    'time' => $tripItems->first()->transaction_date,
-                    'total_orders' => $tripItems->count(),
-                    'total_qty' => $tripQty,
+                    'trip_code'         => $tripCode,
+                    'is_batch'          => str_starts_with($tripCode, 'TRIP-'),
+                    'time'              => $tripItems->first()->transaction_date,
+                    'total_orders'      => $tripItems->count(),
+                    'total_qty'         => $tripQty,
                     'product_breakdown' => $tripProductBreakdown,
-                    'total_amount' => $tripItems->sum('total_amount'),
-                    'transactions' => $tripItems,
+                    'total_amount'      => $tripItems->sum('total_amount'),
+                    'transactions'      => $tripItems,
+                    'is_confirmed'      => $conf !== null,
+                    'confirmation'      => $confirmationPayload,
                 ];
             }
 
+            $totalTripsDriver = $trips->count();
+            $compliancePct = $totalTripsDriver > 0
+                ? round((($onTimeTripsCount + ($lateTripsCount * 0.5)) / $totalTripsDriver) * 100, 1)
+                : 100.0;
+            $avgPrepMinutes = $confirmedTripsCount > 0
+                ? round($prepMinutesSum / $confirmedTripsCount, 1)
+                : 0.0;
+
             $driverRecap[] = [
-                'driver_id' => $dId,
-                'driver_name' => $driverName,
-                'driver_phone' => $driverPhone,
-                'total_trips' => $trips->count(),
-                'total_orders' => $trxs->count(),
-                'total_qty' => $totalQty,
-                'product_quantities' => $productQuantities,
-                'total_amount' => $totalAmount,
-                'total_paid' => $totalPaid,
-                'total_pending' => $totalPending,
-                'trips' => $tripList,
+                'driver_id'                => $dId,
+                'driver_name'              => $driverName,
+                'driver_phone'             => $driverPhone,
+                'total_trips'              => $totalTripsDriver,
+                'total_orders'             => $trxs->count(),
+                'total_qty'                => $totalQty,
+                'product_quantities'       => $productQuantities,
+                'total_amount'             => $totalAmount,
+                'total_paid'               => $totalPaid,
+                'total_pending'            => $totalPending,
+                'confirmed_trips'          => $confirmedTripsCount,
+                'on_time_trips'            => $onTimeTripsCount,
+                'late_trips'               => $lateTripsCount,
+                'unconfirmed_trips'        => $unconfirmedTripsCount,
+                'tarpaulin_used_trips'     => $tarpaulinUsedCount,
+                'avg_prep_minutes'         => $avgPrepMinutes,
+                'departure_compliance_pct' => $compliancePct,
+                'trips'                    => $tripList,
             ];
         }
 

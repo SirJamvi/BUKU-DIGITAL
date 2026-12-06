@@ -1051,6 +1051,8 @@
                     $driverName = $firstTrx->driver->name ?? 'Driver';
                     $driverPhone = $firstTrx->driver->phone ?? '-';
                     $tripCode = $firstTrx->delivery_trip_code ?? $tripKey;
+                    $lookupTripCode = $firstTrx->delivery_trip_code ?: ('TRX-' . str_pad((string) $firstTrx->id, 6, '0', STR_PAD_LEFT));
+                    $tripConfirmation = isset($tripConfirmations) ? $tripConfirmations->get($lookupTripCode) : null;
                     $tripTotal = (float) $tripTrx->sum(fn($t) => (float) $t->effective_payable_amount);
                     $modalTripId = 'modalTrip_' . \Illuminate\Support\Str::slug($tripKey);
                     $totalQtyInTrip = 0;
@@ -1096,6 +1098,42 @@
                             <div class="d-flex justify-content-between align-items-center text-muted small mb-2">
                                 <span><i class="far fa-clock me-1"></i>{{ $firstTrx->transaction_date->format('d/m H:i') }} WIB</span>
                                 <span>{{ $firstTrx->transaction_date->diffForHumans() }}</span>
+                            </div>
+
+                            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2 p-2 rounded border {{ $tripConfirmation ? ($tripConfirmation->sla_status === 'late' ? 'bg-warning bg-opacity-10 border-warning-subtle' : 'bg-success bg-opacity-10 border-success-subtle') : 'bg-danger bg-opacity-10 border-danger-subtle' }}">
+                                <div class="small">
+                                    @if($tripConfirmation)
+                                        @if($tripConfirmation->sla_status === 'late')
+                                            <span class="badge bg-warning text-dark">
+                                                <i class="fas fa-clock me-1"></i>Konfirmasi Telat ({{ $tripConfirmation->prep_duration_minutes }} mnt)
+                                            </span>
+                                        @else
+                                            <span class="badge bg-success">
+                                                <i class="fas fa-check-circle me-1"></i>Siap Berangkat ({{ $tripConfirmation->prep_duration_minutes }} mnt)
+                                            </span>
+                                        @endif
+                                        <span class="badge {{ $tripConfirmation->tarpaulin_checked ? 'bg-info text-dark' : 'bg-secondary' }} ms-1">
+                                            {{ $tripConfirmation->tarpaulin_checked ? 'Terpal ✓' : 'Tanpa Terpal ≥18:00' }}
+                                        </span>
+                                    @else
+                                        <span class="badge bg-danger">
+                                            <i class="fas fa-hourglass-half me-1"></i>Belum Konfirmasi Berangkat
+                                        </span>
+                                    @endif
+                                </div>
+                                @if($tripConfirmation && $tripConfirmation->photo_url)
+                                    <button type="button"
+                                            class="btn btn-outline-dark btn-sm py-0 px-2 btn-view-trip-photo"
+                                            data-photo-url="{{ $tripConfirmation->photo_url }}"
+                                            data-trip-code="{{ $tripCode }}"
+                                            data-driver-name="{{ $driverName }}"
+                                            data-confirmed-at="{{ optional($tripConfirmation->confirmed_at)->setTimezone('Asia/Jakarta')->format('d/m H:i') }} WIB"
+                                            data-prep-minutes="{{ $tripConfirmation->prep_duration_minutes }}"
+                                            data-sla-status="{{ $tripConfirmation->sla_status }}"
+                                            data-tarpaulin="{{ $tripConfirmation->tarpaulin_checked ? 'Terpal Terpasang' : 'Tanpa Terpal (>=18:00)' }}">
+                                        <i class="fas fa-camera me-1"></i>Foto
+                                    </button>
+                                @endif
                             </div>
 
                             <div class="kd-trip-list mb-3 flex-grow-1">
@@ -2850,6 +2888,34 @@ $modalId = 'modalGroup_' . $groupKey;
                         </button>
                     </div>
                 </form>
+            </div>
+        </div>
+    </div>
+
+    {{-- Modal Preview Foto Keberangkatan & Terpal Driver --}}
+    <div class="modal fade" id="modalTripDeparturePhoto" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content border-0 shadow-lg">
+                <div class="modal-header bg-dark text-white">
+                    <div>
+                        <h6 class="modal-title fw-bold mb-0">
+                            <i class="fas fa-camera text-warning me-2"></i>Foto Muatan Keberangkatan
+                        </h6>
+                        <small class="text-white-50" id="tripPhotoModalSubtitle"></small>
+                    </div>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body text-center bg-light">
+                    <div class="d-flex justify-content-center flex-wrap gap-2 mb-3">
+                        <span class="badge bg-primary" id="tripPhotoModalTime"></span>
+                        <span class="badge bg-info text-dark" id="tripPhotoModalTarp"></span>
+                        <span class="badge bg-secondary" id="tripPhotoModalPrep"></span>
+                    </div>
+                    <img id="tripPhotoModalImg" src="" alt="Foto Muatan Driver" class="img-fluid rounded border shadow-sm" style="max-height: 65vh; object-fit: contain;">
+                </div>
+                <div class="modal-footer bg-white">
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Tutup</button>
+                </div>
             </div>
         </div>
     </div>
@@ -5452,5 +5518,24 @@ $modalId = 'modalGroup_' . $groupKey;
             document.getElementById('kasirDrilldownContent').classList.remove('d-none');
         }
     };
+
+    document.addEventListener('click', function (e) {
+        const btn = e.target.closest('.btn-view-trip-photo');
+        if (!btn) return;
+
+        const modalEl = document.getElementById('modalTripDeparturePhoto');
+        if (!modalEl || typeof bootstrap === 'undefined') return;
+
+        document.getElementById('tripPhotoModalImg').src = btn.getAttribute('data-photo-url') || '';
+        document.getElementById('tripPhotoModalSubtitle').textContent =
+            (btn.getAttribute('data-trip-code') || '') + ' • ' + (btn.getAttribute('data-driver-name') || '');
+        document.getElementById('tripPhotoModalTime').textContent = 'Konfirmasi: ' + (btn.getAttribute('data-confirmed-at') || '-');
+        document.getElementById('tripPhotoModalTarp').textContent = btn.getAttribute('data-tarpaulin') || '-';
+        const prepMin = btn.getAttribute('data-prep-minutes') || '0';
+        const sla = btn.getAttribute('data-sla-status') === 'late' ? 'Telat (>15 mnt)' : 'Tepat Waktu';
+        document.getElementById('tripPhotoModalPrep').textContent = 'Prep: ' + prepMin + ' mnt (' + sla + ')';
+
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    });
 </script>
 @endpush

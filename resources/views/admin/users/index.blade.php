@@ -389,6 +389,7 @@
                                     <th class="text-end sortable-col" onclick="sortDriverRecapTable('tableDriverRecapUsers', 'total-amount')" style="cursor: pointer; user-select: none;" title="Klik untuk mengurutkan Total Tagihan">
                                         Total Tagihan <i class="fas fa-sort ms-1 text-muted sort-icon" data-col="total-amount"></i>
                                     </th>
+                                    <th class="text-center">Konfirmasi &amp; Terpal</th>
                                     <th>Status Pembayaran</th>
                                     <th class="text-center pe-3">Aksi</th>
                                 </tr>
@@ -435,6 +436,28 @@
                                     </td>
                                     <td class="text-end fw-bold fs-6 text-dark">
                                         Rp {{ number_format($d['total_amount'], 0, ',', '.') }}
+                                    </td>
+                                    <td class="text-center">
+                                        @php
+                                            $confTrips = (int) ($d['confirmed_trips'] ?? 0);
+                                            $totTrips = (int) ($d['total_trips'] ?? 0);
+                                            $unconfTrips = (int) ($d['unconfirmed_trips'] ?? 0);
+                                            $compPct = (float) ($d['departure_compliance_pct'] ?? 100);
+                                            $avgPrep = (float) ($d['avg_prep_minutes'] ?? 0);
+                                        @endphp
+                                        @if($unconfTrips === 0 && ($d['late_trips'] ?? 0) === 0)
+                                            <span class="badge bg-success">{{ $confTrips }}/{{ $totTrips }} Tepat Waktu</span>
+                                        @elseif($unconfTrips > 0)
+                                            <span class="badge bg-danger">{{ $confTrips }}/{{ $totTrips }} ({{ $unconfTrips }} Belum)</span>
+                                        @else
+                                            <span class="badge bg-warning text-dark">{{ $confTrips }}/{{ $totTrips }} ({{ $d['late_trips'] ?? 0 }} Telat)</span>
+                                        @endif
+                                        <div class="small text-muted mt-1">
+                                            KPI: <strong>{{ $compPct }}%</strong>
+                                            @if($confTrips > 0)
+                                                • Avg {{ $avgPrep }} mnt
+                                            @endif
+                                        </div>
                                     </td>
                                     <td>
                                         <div class="small">
@@ -546,8 +569,33 @@
                             <span class="badge bg-light text-dark border">{{ $pName }}: {{ $qty }}</span>
                             @endforeach
                         </div>
-                        <div class="d-flex align-items-center gap-2">
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
                             <span class="fw-bold text-dark me-2">Subtotal Trip: <span class="text-danger">Rp {{ number_format($trip['total_amount'], 0, ',', '.') }}</span></span>
+                            @if(!empty($trip['confirmation']))
+                                @php $tConf = $trip['confirmation']; @endphp
+                                <span class="badge {{ $tConf['sla_status'] === 'late' ? 'bg-warning text-dark' : 'bg-success' }}">
+                                    {{ $tConf['sla_status'] === 'late' ? 'Telat' : 'Tepat Waktu' }} ({{ $tConf['prep_duration_minutes'] }} mnt)
+                                </span>
+                                <span class="badge {{ $tConf['tarpaulin_checked'] ? 'bg-info text-dark' : 'bg-secondary' }}">
+                                    {{ $tConf['tarpaulin_checked'] ? 'Terpal ✓' : 'Tanpa Terpal ≥18:00' }}
+                                </span>
+                                @if(!empty($tConf['photo_url']))
+                                    <button type="button"
+                                            class="btn btn-sm btn-outline-dark fw-semibold btn-admin-trip-photo"
+                                            data-photo-url="{{ $tConf['photo_url'] }}"
+                                            data-trip-code="{{ $trip['trip_code'] }}"
+                                            data-driver-name="{{ $d['driver_name'] }}"
+                                            data-confirmed-at="{{ $tConf['confirmed_at'] }} WIB"
+                                            data-prep-minutes="{{ $tConf['prep_duration_minutes'] }}"
+                                            data-tarpaulin="{{ $tConf['tarpaulin_checked'] ? 'Terpal Terpasang' : 'Tanpa Terpal (>=18:00)' }}">
+                                        <i class="fas fa-camera me-1"></i> Lihat Foto
+                                    </button>
+                                @endif
+                            @else
+                                <span class="badge bg-danger">
+                                    <i class="fas fa-exclamation-circle me-1"></i>Belum Konfirmasi Berangkat
+                                </span>
+                            @endif
                             @if($trip['is_batch'] && Route::has('kasir.pos.deliveryReceipt'))
                             <a href="{{ route('kasir.pos.deliveryReceipt', $trip['trip_code']) }}" target="_blank" class="btn btn-sm btn-outline-warning text-dark bg-warning bg-opacity-25 fw-bold">
                                 <i class="fas fa-print me-1"></i> Cetak Surat Jalan
@@ -619,6 +667,34 @@
 </div>
 @endforeach
 @endif
+
+{{-- Modal Shared Preview Foto Konfirmasi Keberangkatan Driver (z-index di atas modal detail) --}}
+<div class="modal fade" id="modalAdminTripPhoto" tabindex="-1" aria-hidden="true" style="z-index: 1080;">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-0 shadow-lg">
+            <div class="modal-header bg-dark text-white">
+                <div>
+                    <h6 class="modal-title fw-bold mb-0">
+                        <i class="fas fa-camera text-warning me-2"></i>Foto Muatan &amp; Terpal Driver
+                    </h6>
+                    <small class="text-white-50" id="adminTripPhotoSubtitle"></small>
+                </div>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body text-center bg-light">
+                <div class="d-flex justify-content-center flex-wrap gap-2 mb-3">
+                    <span class="badge bg-primary" id="adminTripPhotoTime"></span>
+                    <span class="badge bg-info text-dark" id="adminTripPhotoTarp"></span>
+                    <span class="badge bg-secondary" id="adminTripPhotoPrep"></span>
+                </div>
+                <img id="adminTripPhotoImg" src="" alt="Foto Keberangkatan Driver" class="img-fluid rounded border shadow-sm" style="max-height: 65vh; object-fit: contain;">
+            </div>
+            <div class="modal-footer bg-white">
+                <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Tutup</button>
+            </div>
+        </div>
+    </div>
+</div>
 @endsection
 
 @push('scripts')
@@ -790,6 +866,32 @@
             }
         });
     }
+
+    document.addEventListener('click', function (e) {
+        const btn = e.target.closest('.btn-admin-trip-photo');
+        if (!btn) return;
+
+        const modalEl = document.getElementById('modalAdminTripPhoto');
+        if (!modalEl || typeof bootstrap === 'undefined') return;
+
+        document.getElementById('adminTripPhotoImg').src = btn.getAttribute('data-photo-url') || '';
+        document.getElementById('adminTripPhotoSubtitle').textContent =
+            (btn.getAttribute('data-trip-code') || '') + ' • ' + (btn.getAttribute('data-driver-name') || '');
+        document.getElementById('adminTripPhotoTime').textContent = 'Konfirmasi: ' + (btn.getAttribute('data-confirmed-at') || '-');
+        document.getElementById('adminTripPhotoTarp').textContent = btn.getAttribute('data-tarpaulin') || '-';
+        document.getElementById('adminTripPhotoPrep').textContent = 'Prep: ' + (btn.getAttribute('data-prep-minutes') || '0') + ' mnt';
+
+        const modalInstance = bootstrap.Modal.getOrCreateInstance(modalEl);
+        modalInstance.show();
+
+        // Pastikan backdrop foto berada di atas modal detail driver yang sedang terbuka
+        setTimeout(() => {
+            const backdrops = document.querySelectorAll('.modal-backdrop');
+            if (backdrops.length > 1) {
+                backdrops[backdrops.length - 1].style.zIndex = '1075';
+            }
+        }, 10);
+    });
 
 </script>
 @endpush

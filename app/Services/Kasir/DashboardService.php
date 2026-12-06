@@ -7,10 +7,12 @@ use App\Models\Inventory;
 use App\Models\CashFlow;
 use App\Models\CashierOpeningBalance;
 use App\Models\Customer;
+use App\Models\DriverTripConfirmation;
 use App\Services\Accounting\DailyTransactionSummaryService;
 use Illuminate\Support\Facades\Auth;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class DashboardService
 {
@@ -152,6 +154,17 @@ class DashboardService
                 return $item->delivery_trip_code ?: ('TRIP-' . ($item->driver_id ?: $item->claimed_by_driver_id) . '-' . $item->transaction_date->format('ymdHi'));
             });
 
+            $tripConfirmations = collect();
+            $tripCodesToLookup = $activeDeliveriesRaw->map(function ($item) {
+                return $item->delivery_trip_code ?: ('TRX-' . str_pad((string) $item->id, 6, '0', STR_PAD_LEFT));
+            })->filter()->unique()->values()->all();
+
+            if (!empty($tripCodesToLookup) && Schema::hasTable('driver_trip_confirmations')) {
+                $tripConfirmations = DriverTripConfirmation::whereIn('delivery_trip_code', $tripCodesToLookup)
+                    ->get()
+                    ->keyBy('delivery_trip_code');
+            }
+
             // 4. [BARU] Ambil Metode Pembayaran Dinamis untuk Dashboard (Modal Pelunasan)
             $paymentMethods = \App\Models\PaymentMethod::where('business_id', $businessId)
                 ->where('is_active', true)
@@ -210,6 +223,7 @@ class DashboardService
                 'salesByPaymentMethod'         => $incomesToday->groupBy('payment_method')->map(fn($rows) => (float) $rows->sum('amount')),
                 'productsSoldToday'            => $productsSoldToday,
                 'activeTrips'                  => $activeTrips,
+                'tripConfirmations'            => $tripConfirmations,
                 'activeTripsTotalAmount'       => (float) $activeDeliveriesRaw->sum(fn($tx) => (float) $tx->effective_payable_amount),
                 'activeTripsOrderCount'        => $activeDeliveriesRaw->count(),
                 'paymentMethods'               => $paymentMethods,
@@ -243,6 +257,7 @@ class DashboardService
                 'salesByPaymentMethod'         => collect(),
                 'productsSoldToday'            => collect(),
                 'activeTrips'                  => collect(),
+                'tripConfirmations'            => collect(),
                 'activeTripsTotalAmount'       => 0,
                 'activeTripsOrderCount'        => 0,
                 'paymentMethods'               => collect(),

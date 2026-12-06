@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\ExpenseSyncController;
 use App\Http\Controllers\Api\V1\AcsCashDrawerSyncController;
+use App\Http\Controllers\Api\V1\AcsTripConfirmationSyncController;
 use App\Http\Controllers\Api\V1\WhatsappReportController;
 use App\Http\Controllers\Api\V1\Kasir\PosApiController;
 use App\Http\Controllers\Api\V1\Auth\LoginApiController; // [TAMBAHAN BARU]
@@ -20,6 +21,7 @@ Route::prefix('v1')->group(function () {
     Route::post('/sync/salary/revoke', [ExpenseSyncController::class, 'revokeFromAttendance']);
     Route::get('/sync/acs/drawer-summary', [AcsCashDrawerSyncController::class, 'getDrawerSummary'])->name('sync.acs.drawer_summary');
     Route::post('/sync/acs/shift-closing', [AcsCashDrawerSyncController::class, 'storeShiftClosing'])->name('sync.acs.shift_closing');
+    Route::post('/sync/acs/trip-confirmation', [AcsTripConfirmationSyncController::class, 'store'])->name('sync.acs.trip_confirmation');
     Route::get('/whatsapp-report', [WhatsappReportController::class, 'generateDailyReport']);
 
     // [RUTE BARU UNTUK SHORTCUT PENGINGAT KASBON]
