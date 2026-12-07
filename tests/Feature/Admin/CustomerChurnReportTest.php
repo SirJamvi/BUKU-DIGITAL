@@ -64,37 +64,37 @@ class CustomerChurnReportTest extends TestCase
     {
         $asOf = Carbon::parse('2026-12-06 10:00:00');
 
-        // Pelanggan 1: biasa beli tiap ~7 hari, terakhir 35 hari lalu lintas 2 cabang -> Mulai Berhenti
+        // Pelanggan 1: biasa beli tiap ~2 hari, terakhir 15 hari lalu lintas 2 cabang -> Mulai Berhenti (>= 14 hari)
         $churningCustomer = Customer::create([
             'business_id' => $this->business->id,
             'name' => 'Toko Maju',
             'phone' => '081234567890',
             'status' => 'active',
         ]);
-        $this->createSale($churningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(49), 500000);
-        $this->createSale($churningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(42), 500000);
-        $this->createSale($churningCustomer->id, $this->branchB->id, $asOf->copy()->subDays(35), 750000);
+        $this->createSale($churningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(19), 500000);
+        $this->createSale($churningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(17), 500000);
+        $this->createSale($churningCustomer->id, $this->branchB->id, $asOf->copy()->subDays(15), 750000);
 
-        // Pelanggan 2: biasa beli tiap ~7 hari, terakhir 20 hari lalu -> Jarang Transaksi
+        // Pelanggan 2: biasa beli tiap ~2 hari, terakhir 8 hari lalu -> Jarang Transaksi (>= 7 hari, < 14 hari)
         $slowingCustomer = Customer::create([
             'business_id' => $this->business->id,
             'name' => 'Warung Sederhana',
             'phone' => '081298765432',
             'status' => 'active',
         ]);
-        $this->createSale($slowingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(34), 300000);
-        $this->createSale($slowingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(27), 300000);
-        $this->createSale($slowingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(20), 300000);
+        $this->createSale($slowingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(12), 300000);
+        $this->createSale($slowingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(10), 300000);
+        $this->createSale($slowingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(8), 300000);
 
-        // Pelanggan 3: masih aktif normal (5 hari lalu) -> tidak masuk daftar berisiko
+        // Pelanggan 3: masih aktif normal (3 hari lalu) -> tidak masuk daftar berisiko
         $healthyCustomer = Customer::create([
             'business_id' => $this->business->id,
             'name' => 'Toko Lancar',
             'phone' => '081311112222',
             'status' => 'active',
         ]);
-        $this->createSale($healthyCustomer->id, $this->branchA->id, $asOf->copy()->subDays(12), 400000);
-        $this->createSale($healthyCustomer->id, $this->branchA->id, $asOf->copy()->subDays(5), 450000);
+        $this->createSale($healthyCustomer->id, $this->branchA->id, $asOf->copy()->subDays(5), 400000);
+        $this->createSale($healthyCustomer->id, $this->branchA->id, $asOf->copy()->subDays(3), 450000);
 
         $service = app(CustomerChurnService::class);
         $analysis = $service->analyzeBusinessChurn($this->business->id, $asOf);
@@ -108,7 +108,7 @@ class CustomerChurnReportTest extends TestCase
         $this->assertSame('Toko Maju', $first['name']);
         $this->assertSame('mulai_berhenti', $first['risk_level']);
         $this->assertEqualsCanonicalizing(['Cabang Pusat', 'Cabang Selatan'], $first['branches']);
-        $this->assertSame(35, $first['days_since_last']);
+        $this->assertSame(15, $first['days_since_last']);
 
         $second = $analysis['customers'][1];
         $this->assertSame('Warung Sederhana', $second['name']);
@@ -229,8 +229,8 @@ class CustomerChurnReportTest extends TestCase
             'phone' => '081233334444',
             'status' => 'active',
         ]);
-        $this->createSale($customer->id, $this->branchA->id, Carbon::now()->subDays(50), 600000);
-        $this->createSale($customer->id, $this->branchA->id, Carbon::now()->subDays(40), 600000);
+        $this->createSale($customer->id, $this->branchA->id, Carbon::now()->subDays(20), 600000);
+        $this->createSale($customer->id, $this->branchA->id, Carbon::now()->subDays(16), 600000);
 
         $risingCustomer = Customer::create([
             'business_id' => $this->business->id,
@@ -238,8 +238,8 @@ class CustomerChurnReportTest extends TestCase
             'phone' => '081255556666',
             'status' => 'active',
         ]);
-        $this->createSale($risingCustomer->id, $this->branchA->id, Carbon::now()->subDays(15), 350000);
-        $this->createSale($risingCustomer->id, $this->branchA->id, Carbon::now()->subDays(5), 450000);
+        $this->createSale($risingCustomer->id, $this->branchA->id, Carbon::now()->subDays(10), 350000);
+        $this->createSale($risingCustomer->id, $this->branchA->id, Carbon::now()->subDays(2), 450000);
 
         $decliningCustomer = Customer::create([
             'business_id' => $this->business->id,
@@ -247,9 +247,9 @@ class CustomerChurnReportTest extends TestCase
             'phone' => '081277778888',
             'status' => 'active',
         ]);
-        $this->createSale($decliningCustomer->id, $this->branchA->id, Carbon::now()->subDays(120), 500000);
-        $this->createSale($decliningCustomer->id, $this->branchA->id, Carbon::now()->subDays(45), 500000);
-        $this->createSale($decliningCustomer->id, $this->branchA->id, Carbon::now()->subDays(38), 500000);
+        $this->createSale($decliningCustomer->id, $this->branchA->id, Carbon::now()->subDays(25), 500000);
+        $this->createSale($decliningCustomer->id, $this->branchA->id, Carbon::now()->subDays(10), 500000);
+        $this->createSale($decliningCustomer->id, $this->branchA->id, Carbon::now()->subDays(8), 500000);
 
         $response = $this->actingAs($this->admin)->get(route('admin.customers.index'));
 
@@ -257,10 +257,44 @@ class CustomerChurnReportTest extends TestCase
         $response->assertSee('Pemantauan Pelanggan Berisiko Berhenti');
         $response->assertSee('Pelanggan Perlu Followup');
         $response->assertSee('Mulai Berhenti');
-        $response->assertSee('Tren Pelanggan: Baru Rajin Beli vs Lama Menurun');
+        $response->assertSee('Tren Pelanggan: Baru Rajin Beli vs Lama Menurun (8 Minggu Terakhir)');
+        $response->assertSee('7 Hari Lalu');
         $response->assertSee('Pelanggan Baru Rajin');
         $response->assertSee('Pelanggan Lama Menurun');
         $response->assertSee('customerLifecycleChart');
+    }
+
+    public function test_weekly_lifecycle_trends_uses_7_day_windows(): void
+    {
+        $asOf = Carbon::parse('2026-12-06 10:00:00');
+
+        $risingCustomer = Customer::create([
+            'business_id' => $this->business->id,
+            'name' => 'Baru Rajin Mingguan',
+            'phone' => '081211110000',
+            'status' => 'active',
+        ]);
+        $this->createSale($risingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(10), 200000);
+        $this->createSale($risingCustomer->id, $this->branchA->id, $asOf->copy()->subDays(2), 250000);
+
+        $decliningCustomer = Customer::create([
+            'business_id' => $this->business->id,
+            'name' => 'Lama Menurun Mingguan',
+            'phone' => '081222220000',
+            'status' => 'active',
+        ]);
+        $this->createSale($decliningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(25), 300000);
+        $this->createSale($decliningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(10), 300000);
+        $this->createSale($decliningCustomer->id, $this->branchA->id, $asOf->copy()->subDays(8), 300000);
+
+        $service = app(CustomerChurnService::class);
+        $trends = $service->getCustomerLifecycleTrends($this->business->id, $asOf);
+
+        $this->assertCount(8, $trends['weekly_trends']);
+        $this->assertSame(1, $trends['summary']['rising_new_count']);
+        $this->assertSame(1, $trends['summary']['declining_old_count']);
+        $this->assertSame(2, $trends['declining_old'][0]['prev_7d_tx']);
+        $this->assertSame(0, $trends['declining_old'][0]['recent_7d_tx']);
     }
 
     public function test_butterfly_customers_are_excluded_from_churn_and_lifecycle_trends(): void

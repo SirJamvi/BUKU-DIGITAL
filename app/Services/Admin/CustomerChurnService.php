@@ -10,10 +10,10 @@ use Illuminate\Support\Facades\Log;
 
 class CustomerChurnService
 {
-    public const MIN_WARNING_DAYS_REPEAT = 14;
-    public const MIN_HIGH_RISK_DAYS_REPEAT = 30;
-    public const SINGLE_TX_WARNING_DAYS = 30;
-    public const SINGLE_TX_HIGH_RISK_DAYS = 60;
+    public const MIN_WARNING_DAYS_REPEAT = 7;
+    public const MIN_HIGH_RISK_DAYS_REPEAT = 14;
+    public const SINGLE_TX_WARNING_DAYS = 7;
+    public const SINGLE_TX_HIGH_RISK_DAYS = 14;
 
     protected ?string $apiKey;
     protected string $model;
@@ -156,18 +156,20 @@ class CustomerChurnService
     }
 
     /**
-     * Menghasilkan data tren siklus hidup pelanggan untuk grafik & daftar ringkas:
-     * 1. Pelanggan baru (<= 90 hari) yang sudah mulai rajin beli (>= 2 transaksi).
-     * 2. Pelanggan lama (> 90 hari) yang pembeliannya mulai menurun.
-     * 3. Tren bulanan 6 bulan terakhir untuk grafik perbandingan.
+     * Menghasilkan data tren siklus hidup pelanggan untuk grafik & daftar ringkas (basis mingguan):
+     * 1. Pelanggan baru (<= 30 hari) yang sudah mulai rajin beli (>= 2 transaksi).
+     * 2. Pelanggan lama (> 14 hari) yang pembeliannya mulai menurun dalam 7 hari terakhir.
+     * 3. Tren mingguan 8 minggu terakhir untuk grafik perbandingan.
      */
     public function getCustomerLifecycleTrends(int $businessId, ?Carbon $asOf = null): array
     {
         $asOf = ($asOf ?? Carbon::now())->copy();
-        $cutoff90Days = $asOf->copy()->subDays(90)->startOfDay();
-        $recent30Start = $asOf->copy()->subDays(30)->startOfDay();
-        $prev30Start = $asOf->copy()->subDays(60)->startOfDay();
-        $sixMonthsStart = $asOf->copy()->subMonths(6)->startOfMonth();
+        $asOfEnd = $asOf->copy()->endOfDay();
+        $newCustomerCutoff = $asOf->copy()->subDays(30)->startOfDay();
+        $oldCustomerCutoff = $asOf->copy()->subDays(14)->startOfDay();
+        $recent7Start = $asOf->copy()->subDays(6)->startOfDay();
+        $prev7Start = $recent7Start->copy()->subDays(7)->startOfDay();
+        $nineWeeksStart = $recent7Start->copy()->subWeeks(8)->startOfDay();
 
         $customerFirstTx = DB::table('transactions')
             ->join('customers', 'transactions.customer_id', '=', 'customers.id')
@@ -200,7 +202,7 @@ class CustomerChurnService
             ->where('transactions.status', '!=', 'cancelled')
             ->whereNull('transactions.voided_at')
             ->whereNotNull('transactions.customer_id')
-            ->where('transactions.transaction_date', '>=', $sixMonthsStart->format('Y-m-d H:i:s'))
+            ->where('transactions.transaction_date', '>=', $nineWeeksStart->format('Y-m-d H:i:s'))
             ->select([
                 'transactions.customer_id',
                 'transactions.transaction_date',
@@ -210,6 +212,13 @@ class CustomerChurnService
             ->get();
 
         $txByCustomer = $recentTransactions->groupBy('customer_id');
+        $parsedDatesByCustomer = [];
+        foreach ($txByCustomer as $cid => $txs) {
+            $parsedDatesByCustomer[(int) $cid] = $txs->map(fn ($tx) => [
+                'date' => Carbon::parse($tx->transaction_date),
+                'amount' => (float) $tx->total_amount,
+            ])->all();
+        }
 
         $risingNew = [];
         $decliningOld = [];
@@ -223,8 +232,8 @@ class CustomerChurnService
                 $branches = ['Pusat'];
             }
 
-            // 1. Pelanggan baru (<= 90 hari sejak transaksi pertama) yang mulai rajin beli (>= 2 transaksi)
-            if ($firstTx->gte($cutoff90Days) && (int) $meta->total_tx >= 2) {
+            // 1. Pelanggan baru (<= 30 hari sejak transaksi pertama) yang mulai rajin beli (>= 2 transaksi)
+            if ($firstTx->gte($newCustomerCutoff) && (int) $meta->total_tx >= 2) {
                 $risingNew[] = [
                     'customer_id' => (int) $customerId,
                     'name' => $meta->customer_name,
@@ -237,26 +246,26 @@ class CustomerChurnService
                 ];
             }
 
-            // 2. Pelanggan lama (> 90 hari) yang frekuensi pembelian 30 hari terakhir menurun vs 30 hari sebelumnya
-            if ($firstTx->lt($cutoff90Days)) {
-                $recent30Count = 0;
-                $recent30Spent = 0.0;
-                $prev30Count = 0;
-                $prev30Spent = 0.0;
+            // 2. Pelanggan lama (> 14 hari) yang frekuensi pembelian 7 hari terakhir menurun vs 7 hari sebelumnya
+            if ($firstTx->lt($oldCustomerCutoff)) {
+                $recent7Count = 0;
+                $recent7Spent = 0.0;
+                $prev7Count = 0;
+                $prev7Spent = 0.0;
 
-                foreach ($custTxs as $tx) {
-                    $txDate = Carbon::parse($tx->transaction_date);
-                    if ($txDate->gte($recent30Start) && $txDate->lte($asOf)) {
-                        $recent30Count++;
-                        $recent30Spent += (float) $tx->total_amount;
-                    } elseif ($txDate->gte($prev30Start) && $txDate->lt($recent30Start)) {
-                        $prev30Count++;
-                        $prev30Spent += (float) $tx->total_amount;
+                foreach ($parsedDatesByCustomer[(int) $customerId] ?? [] as $tx) {
+                    $txDate = $tx['date'];
+                    if ($txDate->gte($recent7Start) && $txDate->lte($asOfEnd)) {
+                        $recent7Count++;
+                        $recent7Spent += $tx['amount'];
+                    } elseif ($txDate->gte($prev7Start) && $txDate->lt($recent7Start)) {
+                        $prev7Count++;
+                        $prev7Spent += $tx['amount'];
                     }
                 }
 
                 $daysSinceLast = max(0, (int) $lastTx->copy()->startOfDay()->diffInDays($asOf->copy()->startOfDay(), false));
-                $isDropping = ($prev30Count >= 2 && $recent30Count < $prev30Count) || ($prev30Count >= 1 && $recent30Count === 0);
+                $isDropping = ($prev7Count >= 2 && $recent7Count < $prev7Count) || ($prev7Count >= 1 && $recent7Count === 0);
 
                 if ($isDropping) {
                     $decliningOld[] = [
@@ -264,10 +273,10 @@ class CustomerChurnService
                         'name' => $meta->customer_name,
                         'phone' => $meta->customer_phone,
                         'branches' => $branches,
-                        'prev_30d_tx' => $prev30Count,
-                        'recent_30d_tx' => $recent30Count,
-                        'prev_30d_spent' => $prev30Spent,
-                        'recent_30d_spent' => $recent30Spent,
+                        'prev_7d_tx' => $prev7Count,
+                        'recent_7d_tx' => $recent7Count,
+                        'prev_7d_spent' => $prev7Spent,
+                        'recent_7d_spent' => $recent7Spent,
                         'days_since_last' => $daysSinceLast,
                         'last_tx_date' => $lastTx->format('d M Y'),
                     ];
@@ -276,41 +285,47 @@ class CustomerChurnService
         }
 
         usort($risingNew, fn (array $a, array $b) => [$b['tx_count'], $b['total_spent']] <=> [$a['tx_count'], $a['total_spent']]);
-        usort($decliningOld, fn (array $a, array $b) => ($b['prev_30d_spent'] - $b['recent_30d_spent']) <=> ($a['prev_30d_spent'] - $a['recent_30d_spent']));
+        usort($decliningOld, fn (array $a, array $b) => ($b['prev_7d_spent'] - $b['recent_7d_spent']) <=> ($a['prev_7d_spent'] - $a['recent_7d_spent']));
 
-        // 3. Bangun series 6 bulan terakhir untuk Chart.js
-        $monthlyCounts = [];
-        foreach ($recentTransactions as $tx) {
-            $ym = Carbon::parse($tx->transaction_date)->format('Y-m');
-            $cid = (int) $tx->customer_id;
-            $monthlyCounts[$cid][$ym] = ($monthlyCounts[$cid][$ym] ?? 0) + 1;
-        }
-
-        $monthlyTrends = [];
-        for ($i = 5; $i >= 0; $i--) {
-            $monthDate = $asOf->copy()->subMonths($i);
-            $ym = $monthDate->format('Y-m');
-            $prevYm = $monthDate->copy()->subMonth()->format('Y-m');
-            $monthEnd = $monthDate->copy()->endOfMonth();
-            $newCustomerCutoff = $monthEnd->copy()->subDays(90);
+        // 3. Bangun series 8 minggu terakhir untuk Chart.js
+        $weeklyTrends = [];
+        for ($i = 7; $i >= 0; $i--) {
+            $weekEnd = $asOf->copy()->subWeeks($i)->endOfDay();
+            $weekStart = $weekEnd->copy()->subDays(6)->startOfDay();
+            $prevWeekStart = $weekStart->copy()->subDays(7)->startOfDay();
+            $prevWeekEnd = $weekStart->copy()->subSecond();
+            $weekNewCutoff = $weekEnd->copy()->subDays(30)->startOfDay();
+            $weekOldCutoff = $weekEnd->copy()->subDays(14)->startOfDay();
 
             $risingCount = 0;
             $decliningCount = 0;
 
             foreach ($customerFirstTx as $customerId => $meta) {
                 $firstTx = Carbon::parse($meta->first_tx_at);
-                $currCount = $monthlyCounts[(int) $customerId][$ym] ?? 0;
-                $prevCount = $monthlyCounts[(int) $customerId][$prevYm] ?? 0;
+                $currCount = 0;
+                $prevCount = 0;
 
-                if ($firstTx->lte($monthEnd) && $firstTx->gte($newCustomerCutoff) && $currCount >= 2) {
+                foreach ($parsedDatesByCustomer[(int) $customerId] ?? [] as $tx) {
+                    $txDate = $tx['date'];
+                    if ($txDate->gte($weekStart) && $txDate->lte($weekEnd)) {
+                        $currCount++;
+                    } elseif ($txDate->gte($prevWeekStart) && $txDate->lte($prevWeekEnd)) {
+                        $prevCount++;
+                    }
+                }
+
+                if ($firstTx->lte($weekEnd) && $firstTx->gte($weekNewCutoff) && $currCount >= 2) {
                     $risingCount++;
-                } elseif ($firstTx->lt($newCustomerCutoff) && $prevCount >= 2 && $currCount < $prevCount) {
+                } elseif (
+                    $firstTx->lt($weekOldCutoff)
+                    && (($prevCount >= 2 && $currCount < $prevCount) || ($prevCount >= 1 && $currCount === 0))
+                ) {
                     $decliningCount++;
                 }
             }
 
-            $monthlyTrends[] = [
-                'label' => $monthDate->translatedFormat('M Y'),
+            $weeklyTrends[] = [
+                'label' => $weekStart->format('d M') . ' - ' . $weekEnd->format('d M'),
                 'rising_new' => $risingCount,
                 'declining_old' => $decliningCount,
             ];
@@ -323,7 +338,7 @@ class CustomerChurnService
             ],
             'rising_new' => $risingNew,
             'declining_old' => $decliningOld,
-            'monthly_trends' => $monthlyTrends,
+            'weekly_trends' => $weeklyTrends,
         ];
     }
 
@@ -380,7 +395,17 @@ PROMPT;
 
         try {
             $raw = $this->callGeminiApi($systemPrompt, $userPrompt);
-            $decoded = json_decode($raw, true);
+            $clean = trim($raw);
+            if (str_starts_with($clean, '```json')) {
+                $clean = substr($clean, 7);
+            }
+            if (str_starts_with($clean, '```')) {
+                $clean = substr($clean, 3);
+            }
+            if (str_ends_with($clean, '```')) {
+                $clean = substr($clean, 0, -3);
+            }
+            $decoded = json_decode(trim($clean), true);
 
             if (
                 is_array($decoded)
@@ -419,6 +444,9 @@ PROMPT;
                 'temperature' => 0.3,
                 'maxOutputTokens' => 800,
                 'responseMimeType' => 'application/json',
+                'thinkingConfig' => [
+                    'thinkingBudget' => 0,
+                ],
             ],
         ];
 

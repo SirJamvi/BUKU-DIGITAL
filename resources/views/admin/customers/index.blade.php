@@ -70,22 +70,22 @@
         $trendSummary = $lifecycleTrends['summary'] ?? [];
         $risingNewList = $lifecycleTrends['rising_new'] ?? [];
         $decliningOldList = $lifecycleTrends['declining_old'] ?? [];
-        $monthlyTrends = $lifecycleTrends['monthly_trends'] ?? [];
+        $weeklyTrends = $lifecycleTrends['weekly_trends'] ?? [];
     @endphp
     <div class="row mb-4">
         <div class="col-12">
-            <x-card title="Tren Pelanggan: Baru Rajin Beli vs Lama Menurun (6 Bulan Terakhir)">
+            <x-card title="Tren Pelanggan: Baru Rajin Beli vs Lama Menurun (8 Minggu Terakhir)">
                 <div class="row g-3 mb-4">
                     <div class="col-md-4">
                         <div class="p-3 rounded border border-success border-opacity-25 bg-success bg-opacity-10 mb-3">
                             <div class="text-success small fw-bold text-uppercase">Pelanggan Baru Mulai Rajin Beli</div>
                             <h2 class="mb-1 text-success">{{ $trendSummary['rising_new_count'] ?? 0 }}</h2>
-                            <small class="text-muted">Pelanggan baru (&le; 90 hari) dengan &ge; 2 transaksi</small>
+                            <small class="text-muted">Pelanggan baru (&le; 30 hari) dengan &ge; 2 transaksi</small>
                         </div>
                         <div class="p-3 rounded border border-danger border-opacity-25 bg-danger bg-opacity-10">
                             <div class="text-danger small fw-bold text-uppercase">Pelanggan Lama Mulai Menurun</div>
                             <h2 class="mb-1 text-danger">{{ $trendSummary['declining_old_count'] ?? 0 }}</h2>
-                            <small class="text-muted">Pelanggan lama (&gt; 90 hari) yang frekuensinya turun dalam 30 hari terakhir</small>
+                            <small class="text-muted">Pelanggan lama (&gt; 14 hari) yang frekuensinya turun dalam 7 hari terakhir</small>
                         </div>
                     </div>
                     <div class="col-md-8">
@@ -129,7 +129,7 @@
                                 </table>
                             </div>
                         @else
-                            <div class="text-muted small fst-italic">Belum ada pelanggan baru dengan repeat order dalam 90 hari terakhir.</div>
+                            <div class="text-muted small fst-italic">Belum ada pelanggan baru dengan repeat order dalam 30 hari terakhir.</div>
                         @endif
                     </div>
 
@@ -144,7 +144,7 @@
                                         <tr>
                                             <th>Pelanggan</th>
                                             <th>Cabang</th>
-                                            <th class="text-center">30 Hari Lalu &rarr; Kini</th>
+                                            <th class="text-center">7 Hari Lalu &rarr; Kini</th>
                                             <th>Terakhir Beli</th>
                                         </tr>
                                     </thead>
@@ -158,9 +158,9 @@
                                                 </td>
                                                 <td class="small">{{ implode(', ', $item['branches']) }}</td>
                                                 <td class="text-center">
-                                                    <span class="badge bg-secondary">{{ $item['prev_30d_tx'] }}x</span>
+                                                    <span class="badge bg-secondary">{{ $item['prev_7d_tx'] }}x</span>
                                                     &rarr;
-                                                    <span class="badge bg-danger">{{ $item['recent_30d_tx'] }}x</span>
+                                                    <span class="badge bg-danger">{{ $item['recent_7d_tx'] }}x</span>
                                                 </td>
                                                 <td class="small">
                                                     {{ $item['last_tx_date'] }}
@@ -381,7 +381,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     const lifecycleCtx = document.getElementById('customerLifecycleChart');
-    const lifecycleData = @json($monthlyTrends);
+    const lifecycleData = @json($weeklyTrends);
     if (lifecycleCtx && Array.isArray(lifecycleData)) {
         new Chart(lifecycleCtx, {
             type: 'bar',
