@@ -42,6 +42,16 @@
     .stat-card:hover {
         box-shadow: 0 4px 14px rgba(0,0,0,0.06);
     }
+    .row-red-lane {
+        background-color: rgba(220, 38, 38, 0.045) !important;
+        border-left: 4px solid #dc2626;
+    }
+    .row-red-lane:hover {
+        background-color: rgba(220, 38, 38, 0.08) !important;
+    }
+    .row-green-lane {
+        border-left: 4px solid #16a34a;
+    }
 </style>
 @endpush
 
@@ -65,15 +75,15 @@
                 <div>
                     {{-- Quick Date Filter Buttons --}}
                     <div class="btn-group shadow-sm" role="group">
-                        <a href="{{ route('admin.proof-audit.index', ['quick_date' => 'today', 'tab' => $activeTab]) }}" 
+                        <a href="{{ route('admin.proof-audit.index', ['quick_date' => 'today', 'tab' => $activeTab, 'lane' => $lane ?? 'all', 'view_mode' => $viewMode ?? 'grouped']) }}" 
                            class="btn btn-sm {{ $quickDate === 'today' ? 'btn-primary fw-bold' : 'btn-outline-secondary' }}">
                             <i class="fas fa-calendar-day me-1"></i> Hari Ini
                         </a>
-                        <a href="{{ route('admin.proof-audit.index', ['quick_date' => 'yesterday', 'tab' => $activeTab]) }}" 
+                        <a href="{{ route('admin.proof-audit.index', ['quick_date' => 'yesterday', 'tab' => $activeTab, 'lane' => $lane ?? 'all', 'view_mode' => $viewMode ?? 'grouped']) }}" 
                            class="btn btn-sm {{ $quickDate === 'yesterday' ? 'btn-primary fw-bold' : 'btn-outline-secondary' }}">
                             <i class="fas fa-history me-1"></i> Kemarin
                         </a>
-                        <a href="{{ route('admin.proof-audit.index', ['quick_date' => 'last_7_days', 'tab' => $activeTab]) }}" 
+                        <a href="{{ route('admin.proof-audit.index', ['quick_date' => 'last_7_days', 'tab' => $activeTab, 'lane' => $lane ?? 'all', 'view_mode' => $viewMode ?? 'grouped']) }}" 
                            class="btn btn-sm {{ $quickDate === 'last_7_days' ? 'btn-primary fw-bold' : 'btn-outline-secondary' }}">
                             <i class="fas fa-calendar-week me-1"></i> 7 Hari Terakhir
                         </a>
@@ -87,6 +97,8 @@
             <form action="{{ route('admin.proof-audit.index') }}" method="GET" class="row g-2 align-items-center">
                 <input type="hidden" name="quick_date" value="custom">
                 <input type="hidden" name="tab" value="{{ $activeTab }}">
+                <input type="hidden" name="lane" value="{{ $lane ?? 'all' }}">
+                <input type="hidden" name="view_mode" value="{{ $viewMode ?? 'grouped' }}">
                 
                 <div class="col-auto">
                     <span class="small fw-bold text-muted"><i class="fas fa-filter me-1"></i>Rentang Tanggal:</span>
@@ -171,6 +183,39 @@
         </div>
     </div>
 
+    {{-- Toolbar Filter Jalur Audit Kaizen (Jalur Merah vs Jalur Hijau) --}}
+    <div class="card border-0 shadow-sm mb-4" style="border-radius: 12px;">
+        <div class="card-body py-3 px-4">
+            <div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-center gap-3">
+                <div>
+                    <div class="fw-bold text-dark small mb-1">
+                        <i class="fas fa-traffic-light text-danger me-1"></i> Filter Jalur Audit Kaizen (Fokus pada Risiko Tinggi)
+                    </div>
+                    <div class="text-muted" style="font-size: 0.78rem;">
+                        <strong>Jalur Merah:</strong> Pengeluaran &ge; Rp {{ number_format($redLaneExpenseThreshold ?? 300000, 0, ',', '.') }}, tanpa struk, transfer tanpa bukti WA, atau transaksi pernah diedit.
+                    </div>
+                </div>
+                <div class="d-flex flex-wrap gap-2">
+                    <a href="{{ request()->fullUrlWithQuery(['lane' => 'all', 'expenses_page' => 1, 'payments_page' => 1]) }}"
+                       class="btn btn-sm {{ ($lane ?? 'all') === 'all' ? 'btn-dark fw-bold' : 'btn-outline-secondary' }}">
+                        <i class="fas fa-layer-group me-1"></i> Semua ({{ ($totalRedLaneCount ?? 0) + ($totalGreenLaneCount ?? 0) }})
+                    </a>
+                    <a href="{{ request()->fullUrlWithQuery(['lane' => 'red', 'expenses_page' => 1, 'payments_page' => 1]) }}"
+                       class="btn btn-sm {{ ($lane ?? 'all') === 'red' ? 'btn-danger fw-bold' : 'btn-outline-danger' }}">
+                        <i class="fas fa-exclamation-triangle me-1"></i> Jalur Merah &mdash; Prioritas ({{ $totalRedLaneCount ?? 0 }})
+                        @if(($totalRedLaneUnverified ?? 0) > 0)
+                            <span class="badge bg-white text-danger ms-1">{{ $totalRedLaneUnverified }} blm audit</span>
+                        @endif
+                    </a>
+                    <a href="{{ request()->fullUrlWithQuery(['lane' => 'green', 'expenses_page' => 1, 'payments_page' => 1]) }}"
+                       class="btn btn-sm {{ ($lane ?? 'all') === 'green' ? 'btn-success fw-bold' : 'btn-outline-success' }}">
+                        <i class="fas fa-check-circle me-1"></i> Jalur Hijau &mdash; Normal ({{ $totalGreenLaneCount ?? 0 }})
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+
     {{-- Tabs Section --}}
     <div class="card border-0 shadow-sm" style="border-radius: 12px;">
         <div class="card-header bg-white border-bottom p-0">
@@ -229,7 +274,19 @@
                             </thead>
                             <tbody>
                                 @forelse($expenses as $expense)
-                                <tr>
+                                @php
+                                    $expMissingProof = empty($expense->receipt_image);
+                                    $expHighNominal = (float) $expense->amount >= ($redLaneExpenseThreshold ?? 300000);
+                                    $expIsRedLane = $expMissingProof || $expHighNominal;
+                                    $expReasons = [];
+                                    if ($expMissingProof) {
+                                        $expReasons[] = 'Tanpa Nota';
+                                    }
+                                    if ($expHighNominal) {
+                                        $expReasons[] = '&ge; Rp 300rb';
+                                    }
+                                @endphp
+                                <tr class="{{ $expIsRedLane ? 'row-red-lane' : 'row-green-lane' }}">
                                     <td>
                                         @if(!empty($expense->receipt_image))
                                             @php
@@ -279,6 +336,17 @@
                                     </td>
                                     <td>
                                         <span class="small text-muted">{{ $expense->description }}</span>
+                                        <div class="mt-1">
+                                            @if($expIsRedLane)
+                                                <span class="badge bg-danger bg-opacity-10 text-danger border border-danger border-opacity-25" style="font-size: 0.68rem;">
+                                                    <i class="fas fa-exclamation-circle me-1"></i>Jalur Merah: {!! implode(' &bull; ', $expReasons) !!}
+                                                </span>
+                                            @else
+                                                <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25" style="font-size: 0.68rem;">
+                                                    <i class="fas fa-check-circle me-1"></i>Jalur Hijau: Normal
+                                                </span>
+                                            @endif
+                                        </div>
                                     </td>
                                     <td class="text-end fw-bold text-danger">
                                         Rp {{ number_format($expense->amount, 0, ',', '.') }}
@@ -398,8 +466,20 @@
                                             $uniqueCashiers = $items->pluck('createdBy.name')->filter()->unique()->values();
                                             $cashierNames = $uniqueCashiers->take(2)->implode(', ') . ($uniqueCashiers->count() > 2 ? ' +' . ($uniqueCashiers->count() - 2) : '');
                                             $bulkInvoiceList = $items->map(fn($item) => '#' . str_pad($item->id, 6, '0', STR_PAD_LEFT))->implode(', ');
+
+                                            $batchMissingProof = (bool) ($batch->batch_missing_proof ?? empty($firstTx?->payment_proof));
+                                            $batchEditCount = (int) $items->sum(fn($item) => (int) ($item->edit_logs_count ?? 0));
+                                            $batchHasEdits = (bool) ($batch->batch_has_edits ?? ($batchEditCount > 0));
+                                            $batchIsRedLane = $batchMissingProof || $batchHasEdits;
+                                            $batchLaneReasons = [];
+                                            if ($batchMissingProof) {
+                                                $batchLaneReasons[] = 'Tanpa Bukti WA';
+                                            }
+                                            if ($batchHasEdits) {
+                                                $batchLaneReasons[] = 'Pernah Diedit' . ($batchEditCount > 0 ? " ({$batchEditCount}x)" : '');
+                                            }
                                         @endphp
-                                        <tr>
+                                        <tr class="{{ $batchIsRedLane ? 'row-red-lane' : 'row-green-lane' }}">
                                             <td>
                                                 @if($firstTx && !empty($firstTx->payment_proof))
                                                     <div class="position-relative d-inline-block">
@@ -481,6 +561,17 @@
                                                 @else
                                                     <span class="small text-muted">{{ $firstTx->notes ?? '-' }}</span>
                                                 @endif
+                                                <div class="mt-1">
+                                                    @if($batchIsRedLane)
+                                                        <span class="badge bg-danger bg-opacity-10 text-danger border border-danger border-opacity-25" style="font-size: 0.68rem;">
+                                                            <i class="fas fa-exclamation-circle me-1"></i>Jalur Merah: {{ implode(' • ', $batchLaneReasons) }}
+                                                        </span>
+                                                    @else
+                                                        <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25" style="font-size: 0.68rem;">
+                                                            <i class="fas fa-check-circle me-1"></i>Jalur Hijau: Normal
+                                                        </span>
+                                                    @endif
+                                                </div>
                                             </td>
                                             <td class="text-end">
                                                 <div class="fw-bold text-success fs-6">
@@ -550,6 +641,9 @@
                                                                     <a href="{{ route('admin.transactions.show', $item->id) }}" target="_blank" class="text-primary text-decoration-none">
                                                                         #{{ str_pad($item->id, 6, '0', STR_PAD_LEFT) }} <i class="fas fa-external-link-alt fa-xs text-muted"></i>
                                                                     </a>
+                                                                    @if((int) ($item->edit_logs_count ?? 0) > 0)
+                                                                        <span class="badge bg-danger ms-1" style="font-size: 0.64rem;">Diedit {{ $item->edit_logs_count }}x</span>
+                                                                    @endif
                                                                 </td>
                                                                 <td>{{ $item->transaction_date ? $item->transaction_date->format('d/m/Y H:i') : '-' }} WIB</td>
                                                                 <td>{{ $item->createdBy->name ?? '-' }}</td>
@@ -618,8 +712,18 @@
                                         $bulkTotalAmount = $bulkGroup->sum('total_amount');
                                         $bulkHash = md5($tx->payment_proof ?? $tx->id);
                                         $bulkInvoiceList = $bulkGroup->map(fn($item) => '#' . str_pad($item->id, 6, '0', STR_PAD_LEFT))->implode(', ');
+                                        $txMissingProof = empty($tx->payment_proof);
+                                        $txEditCount = (int) ($tx->edit_logs_count ?? 0);
+                                        $txIsRedLane = $txMissingProof || $txEditCount > 0;
+                                        $txLaneReasons = [];
+                                        if ($txMissingProof) {
+                                            $txLaneReasons[] = 'Tanpa Bukti WA';
+                                        }
+                                        if ($txEditCount > 0) {
+                                            $txLaneReasons[] = "Pernah Diedit ({$txEditCount}x)";
+                                        }
                                     @endphp
-                                    <tr>
+                                    <tr class="{{ $txIsRedLane ? 'row-red-lane' : 'row-green-lane' }}">
                                         <td>
                                             @if(!empty($tx->payment_proof))
                                                 <div class="position-relative d-inline-block">
@@ -679,6 +783,17 @@
                                         </td>
                                         <td>
                                             <span class="small text-muted">{{ $tx->notes ?? '-' }}</span>
+                                            <div class="mt-1">
+                                                @if($txIsRedLane)
+                                                    <span class="badge bg-danger bg-opacity-10 text-danger border border-danger border-opacity-25" style="font-size: 0.68rem;">
+                                                        <i class="fas fa-exclamation-circle me-1"></i>Jalur Merah: {{ implode(' • ', $txLaneReasons) }}
+                                                    </span>
+                                                @else
+                                                    <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25" style="font-size: 0.68rem;">
+                                                        <i class="fas fa-check-circle me-1"></i>Jalur Hijau: Normal
+                                                    </span>
+                                                @endif
+                                            </div>
                                         </td>
                                         <td class="text-end">
                                             <div class="fw-bold text-success">

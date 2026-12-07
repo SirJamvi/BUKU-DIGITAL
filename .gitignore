@@ -54,3 +54,10 @@ name
 DEPLOY.md
 DOCS_*.md
 DOKUMENTASI_*.md
+
+# Kaizen 5S — Cegah file perbaikan/skrip ad-hoc menumpuk di root
+/fix-*.php
+/upload-*.ps1
+/.htaccess_backup
+/struktur_db.txt
+/kode_*.txt

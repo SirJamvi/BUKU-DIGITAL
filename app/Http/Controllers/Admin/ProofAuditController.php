@@ -14,11 +14,13 @@ use Illuminate\Support\Facades\Schema;
 
 class ProofAuditController extends Controller
 {
+    public const RED_LANE_EXPENSE_THRESHOLD = 300000;
+
     /**
      * Menampilkan Halaman Pusat Audit Bukti Kasir:
      * - Bukti Nota Pengeluaran (Expenses)
      * - Bukti Pembayaran / Transfer Non-Tunai WA (Pelunasan Piutang / Kasbon)
-     * Mendukung filter Hari Ini, Kemarin, dan Hari Sebelum-sebelumnya.
+     * Mendukung filter Hari Ini, Kemarin, Hari Sebelum-sebelumnya, serta Jalur Merah vs Jalur Hijau.
      */
     public function index(Request $request): View
     {
@@ -45,6 +47,15 @@ class ProofAuditController extends Controller
         }
 
         $activeTab = $request->input('tab', 'all');
+        $lane = in_array($request->input('lane'), ['all', 'red', 'green'], true)
+            ? $request->input('lane')
+            : 'all';
+
+        $hasReceiptCol = Schema::hasColumn('cash_flow', 'receipt_image');
+        $hasProofCol = Schema::hasColumn('transactions', 'payment_proof');
+        $hasProofVerifiedColCf = Schema::hasColumn('cash_flow', 'proof_verified_at');
+        $hasProofVerifiedColTx = Schema::hasColumn('transactions', 'proof_verified_at');
+        $hasEditLogsTable = Schema::hasTable('transaction_edit_logs');
 
         // 2. Query Bukti Pengeluaran (Expenses)
         $expenseQuery = CashFlow::where('business_id', $businessId)
@@ -54,11 +65,32 @@ class ProofAuditController extends Controller
 
         // Filter opsi bukti pengeluaran jika dipilih
         if ($request->input('expense_filter') === 'with_proof') {
-            $expenseQuery->whereNotNull('receipt_image');
+            $expenseQuery->whereNotNull('receipt_image')->where('receipt_image', '!=', '');
         } elseif ($request->input('expense_filter') === 'without_proof') {
-            $expenseQuery->whereNull('receipt_image');
+            $expenseQuery->where(function ($q) {
+                $q->whereNull('receipt_image')->orWhere('receipt_image', '');
+            });
         } elseif ($request->input('expense_filter') === 'unverified') {
             $expenseQuery->whereNull('proof_verified_at');
+        }
+
+        $this->applyExpenseLaneFilter($expenseQuery, $lane, $hasReceiptCol);
+
+        if ($lane === 'all') {
+            $redCaseSql = $hasReceiptCol
+                ? "(receipt_image IS NULL OR receipt_image = '' OR amount >= ?)"
+                : '(amount >= ?)';
+            if ($hasProofVerifiedColCf) {
+                $expenseQuery->orderByRaw(
+                    "CASE WHEN proof_verified_at IS NULL AND {$redCaseSql} THEN 0 ELSE 1 END ASC",
+                    [self::RED_LANE_EXPENSE_THRESHOLD]
+                );
+            } else {
+                $expenseQuery->orderByRaw(
+                    "CASE WHEN {$redCaseSql} THEN 0 ELSE 1 END ASC",
+                    [self::RED_LANE_EXPENSE_THRESHOLD]
+                );
+            }
         }
 
         $expenses = $expenseQuery->latest('date')->latest('id')->paginate(15, ['*'], 'expenses_page')->withQueryString();
@@ -72,55 +104,74 @@ class ProofAuditController extends Controller
             // Transaksi yang dilunasi dengan 1 bukti transfer WA (bulk) dikelompokkan
             // menjadi 1 baris utama sesuai mutasi rekening, dengan accordion rincian nota.
             // =========================================================================
-            $innerQuery = Transaction::where('business_id', $businessId)
-                ->where('payment_status', 'paid')
-                ->where('status', '!=', 'cancelled')
-                ->where('payment_method', '!=', 'cash')
-                ->where(function ($q) use ($startDate, $endDate) {
-                    $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                      ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-                });
+            $innerQuery = $this->baseNonCashPaymentsQuery($businessId, $startDate, $endDate);
 
             if ($request->input('payment_filter') === 'with_proof') {
-                $innerQuery->whereNotNull('payment_proof');
+                $innerQuery->whereNotNull('payment_proof')->where('payment_proof', '!=', '');
             } elseif ($request->input('payment_filter') === 'without_proof') {
-                $innerQuery->whereNull('payment_proof');
+                $innerQuery->where(function ($q) {
+                    $q->whereNull('payment_proof')->orWhere('payment_proof', '');
+                });
             } elseif ($request->input('payment_filter') === 'unverified') {
                 $innerQuery->whereNull('proof_verified_at');
             }
+
+            $missingProofExpr = $hasProofCol
+                ? "CASE WHEN payment_proof IS NULL OR payment_proof = '' THEN 1 ELSE 0 END"
+                : '0';
+            $hasEditExpr = $hasEditLogsTable
+                ? 'CASE WHEN EXISTS (SELECT 1 FROM transaction_edit_logs WHERE transaction_edit_logs.transaction_id = transactions.id) THEN 1 ELSE 0 END'
+                : '0';
+            $batchKeyExpr = $hasProofCol
+                ? "CASE WHEN payment_proof IS NOT NULL AND payment_proof != '' THEN payment_proof ELSE CONCAT('single_', id) END"
+                : "CONCAT('single_', id)";
 
             $innerQuery->select([
                 'id',
                 'total_amount',
                 'updated_at',
                 'proof_verified_at',
-                \Illuminate\Support\Facades\DB::raw("CASE WHEN payment_proof IS NOT NULL AND payment_proof != '' THEN payment_proof ELSE CONCAT('single_', id) END as batch_key")
+                \Illuminate\Support\Facades\DB::raw("{$missingProofExpr} as is_missing_proof"),
+                \Illuminate\Support\Facades\DB::raw("{$hasEditExpr} as has_edit_logs"),
+                \Illuminate\Support\Facades\DB::raw("{$batchKeyExpr} as batch_key"),
             ]);
 
-            $payments = \Illuminate\Support\Facades\DB::table($innerQuery, 't')
+            $paymentsQuery = \Illuminate\Support\Facades\DB::table($innerQuery, 't')
                 ->select([
                     't.batch_key',
-                    \Illuminate\Support\Facades\DB::raw("MAX(t.id) as latest_id"),
-                    \Illuminate\Support\Facades\DB::raw("COUNT(t.id) as batch_count"),
-                    \Illuminate\Support\Facades\DB::raw("SUM(t.total_amount) as total_batch_amount"),
-                    \Illuminate\Support\Facades\DB::raw("MAX(t.updated_at) as batch_updated_at"),
-                    \Illuminate\Support\Facades\DB::raw("MIN(t.proof_verified_at) as batch_verified_at")
+                    \Illuminate\Support\Facades\DB::raw('MAX(t.id) as latest_id'),
+                    \Illuminate\Support\Facades\DB::raw('COUNT(t.id) as batch_count'),
+                    \Illuminate\Support\Facades\DB::raw('SUM(t.total_amount) as total_batch_amount'),
+                    \Illuminate\Support\Facades\DB::raw('MAX(t.updated_at) as batch_updated_at'),
+                    \Illuminate\Support\Facades\DB::raw('MIN(t.proof_verified_at) as batch_verified_at'),
+                    \Illuminate\Support\Facades\DB::raw('MAX(t.is_missing_proof) as batch_missing_proof'),
+                    \Illuminate\Support\Facades\DB::raw('MAX(t.has_edit_logs) as batch_has_edits'),
                 ])
-                ->groupBy('t.batch_key')
+                ->groupBy('t.batch_key');
+
+            if ($lane === 'red') {
+                $paymentsQuery->havingRaw('MAX(t.is_missing_proof) = 1 OR MAX(t.has_edit_logs) = 1');
+            } elseif ($lane === 'green') {
+                $paymentsQuery->havingRaw('MAX(t.is_missing_proof) = 0 AND MAX(t.has_edit_logs) = 0');
+            } else {
+                $paymentsQuery->orderByRaw('CASE WHEN MIN(t.proof_verified_at) IS NULL AND (MAX(t.is_missing_proof) = 1 OR MAX(t.has_edit_logs) = 1) THEN 0 ELSE 1 END ASC');
+            }
+
+            $payments = $paymentsQuery
                 ->orderByDesc('batch_updated_at')
                 ->paginate(15, ['*'], 'payments_page')
                 ->withQueryString();
 
             // Eager-load seluruh detail transaksi untuk batch pada halaman ini
             $batchItems = collect($payments->items());
-            $proofPaths = $batchItems->pluck('batch_key')->filter(fn($k) => !str_starts_with($k, 'single_'))->values();
-            $singleIds = $batchItems->pluck('batch_key')->filter(fn($k) => str_starts_with($k, 'single_'))->map(fn($k) => (int)substr($k, 7))->values();
+            $proofPaths = $batchItems->pluck('batch_key')->filter(fn ($k) => !str_starts_with($k, 'single_'))->values();
+            $singleIds = $batchItems->pluck('batch_key')->filter(fn ($k) => str_starts_with($k, 'single_'))->map(fn ($k) => (int) substr($k, 7))->values();
 
             $loadedTransactions = collect();
             if ($proofPaths->isNotEmpty() || $singleIds->isNotEmpty()) {
-                $loadedTransactions = Transaction::where('business_id', $businessId)
+                $txLoadQuery = Transaction::where('business_id', $businessId)
                     ->where('status', '!=', 'cancelled')
-                    ->where(function($q) use ($proofPaths, $singleIds) {
+                    ->where(function ($q) use ($proofPaths, $singleIds) {
                         if ($proofPaths->isNotEmpty()) {
                             $q->whereIn('payment_proof', $proofPaths);
                         }
@@ -128,10 +179,16 @@ class ProofAuditController extends Controller
                             $q->orWhereIn('id', $singleIds);
                         }
                     })
-                    ->with(['customer', 'createdBy', 'proofVerifiedBy'])
+                    ->with(['customer', 'createdBy', 'proofVerifiedBy']);
+
+                if ($hasEditLogsTable) {
+                    $txLoadQuery->withCount('editLogs');
+                }
+
+                $loadedTransactions = $txLoadQuery
                     ->orderBy('id', 'asc')
                     ->get()
-                    ->groupBy(function($item) {
+                    ->groupBy(function ($item) {
                         return (!empty($item->payment_proof)) ? $item->payment_proof : ('single_' . $item->id);
                     });
             }
@@ -139,22 +196,34 @@ class ProofAuditController extends Controller
             $bulkGroups = $loadedTransactions;
         } else {
             // Mode Rinci per Nota Satuan
-            $txQuery = Transaction::where('business_id', $businessId)
-                ->where('payment_status', 'paid')
-                ->where('status', '!=', 'cancelled')
-                ->where('payment_method', '!=', 'cash')
-                ->where(function ($q) use ($startDate, $endDate) {
-                    $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                      ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-                })
+            $txQuery = $this->baseNonCashPaymentsQuery($businessId, $startDate, $endDate)
                 ->with(['customer', 'createdBy', 'proofVerifiedBy']);
 
+            if ($hasEditLogsTable) {
+                $txQuery->withCount('editLogs');
+            }
+
             if ($request->input('payment_filter') === 'with_proof') {
-                $txQuery->whereNotNull('payment_proof');
+                $txQuery->whereNotNull('payment_proof')->where('payment_proof', '!=', '');
             } elseif ($request->input('payment_filter') === 'without_proof') {
-                $txQuery->whereNull('payment_proof');
+                $txQuery->where(function ($q) {
+                    $q->whereNull('payment_proof')->orWhere('payment_proof', '');
+                });
             } elseif ($request->input('payment_filter') === 'unverified') {
                 $txQuery->whereNull('proof_verified_at');
+            }
+
+            $this->applyTransactionLaneFilter($txQuery, $lane, $hasProofCol, $hasEditLogsTable);
+
+            if ($lane === 'all') {
+                $txRedCond = $this->transactionRedLaneSql($hasProofCol, $hasEditLogsTable);
+                if ($txRedCond !== '0 = 1') {
+                    if ($hasProofVerifiedColTx) {
+                        $txQuery->orderByRaw("CASE WHEN proof_verified_at IS NULL AND ({$txRedCond}) THEN 0 ELSE 1 END ASC");
+                    } else {
+                        $txQuery->orderByRaw("CASE WHEN ({$txRedCond}) THEN 0 ELSE 1 END ASC");
+                    }
+                }
             }
 
             $payments = $txQuery->latest('updated_at')->paginate(15, ['*'], 'payments_page')->withQueryString();
@@ -162,96 +231,81 @@ class ProofAuditController extends Controller
             $proofPaths = $payments->pluck('payment_proof')->filter()->unique()->values();
             $bulkGroups = collect();
             if ($proofPaths->isNotEmpty()) {
-                $bulkTransactions = Transaction::where('business_id', $businessId)
+                $bulkQuery = Transaction::where('business_id', $businessId)
                     ->whereIn('payment_proof', $proofPaths)
-                    ->with(['customer', 'createdBy'])
-                    ->orderBy('id', 'asc')
-                    ->get();
-
-                $bulkGroups = $bulkTransactions->groupBy('payment_proof');
+                    ->with(['customer', 'createdBy']);
+                if ($hasEditLogsTable) {
+                    $bulkQuery->withCount('editLogs');
+                }
+                $bulkGroups = $bulkQuery->orderBy('id', 'asc')->get()->groupBy('payment_proof');
             }
             $loadedTransactions = $bulkGroups;
         }
 
-        // 4. Ringkasan Statistik untuk Banner/Dashboard Audit
-        $hasReceiptCol = Schema::hasColumn('cash_flow', 'receipt_image');
-        $hasProofCol = Schema::hasColumn('transactions', 'payment_proof');
-
-        $totalExpensesAmount = CashFlow::where('business_id', $businessId)
+        // 4. Ringkasan Statistik untuk Banner/Dashboard Audit + Jalur Merah/Hijau
+        $baseExpensesQuery = CashFlow::where('business_id', $businessId)
             ->where('type', 'expense')
-            ->whereBetween('date', [$startDate, $endDate])
-            ->sum('amount');
+            ->whereBetween('date', [$startDate, $endDate]);
 
-        $totalExpensesCount = CashFlow::where('business_id', $businessId)
-            ->where('type', 'expense')
-            ->whereBetween('date', [$startDate, $endDate])
-            ->count();
+        $totalExpensesAmount = (clone $baseExpensesQuery)->sum('amount');
+        $totalExpensesCount = (clone $baseExpensesQuery)->count();
+        $expensesWithProofCount = $hasReceiptCol
+            ? (clone $baseExpensesQuery)->whereNotNull('receipt_image')->where('receipt_image', '!=', '')->count()
+            : 0;
 
-        $expensesWithProofCount = $hasReceiptCol ? CashFlow::where('business_id', $businessId)
-            ->where('type', 'expense')
-            ->whereBetween('date', [$startDate, $endDate])
-            ->whereNotNull('receipt_image')
-            ->count() : 0;
+        $redExpensesQuery = (clone $baseExpensesQuery);
+        $this->applyExpenseLaneFilter($redExpensesQuery, 'red', $hasReceiptCol);
+        $redLaneExpensesCount = (clone $redExpensesQuery)->count();
+        $redLaneExpensesUnverified = $hasProofVerifiedColCf
+            ? (clone $redExpensesQuery)->whereNull('proof_verified_at')->count()
+            : $redLaneExpensesCount;
+        $greenLaneExpensesCount = max(0, $totalExpensesCount - $redLaneExpensesCount);
 
-        $totalPaymentsAmount = Transaction::where('business_id', $businessId)
-            ->where('payment_status', 'paid')
-            ->where('payment_method', '!=', 'cash')
-            ->where(function ($q) use ($startDate, $endDate) {
-                $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                  ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-            })
-            ->sum('total_amount');
+        $basePaymentsQuery = $this->baseNonCashPaymentsQuery($businessId, $startDate, $endDate);
+        $totalPaymentsAmount = (clone $basePaymentsQuery)->sum('total_amount');
+        $totalPaymentsCount = (clone $basePaymentsQuery)->count();
 
-        $totalPaymentsCount = Transaction::where('business_id', $businessId)
-            ->where('payment_status', 'paid')
-            ->where('payment_method', '!=', 'cash')
-            ->where(function ($q) use ($startDate, $endDate) {
-                $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                  ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-            })
-            ->count();
-
-        $totalPaymentBatchesCount = Transaction::where('business_id', $businessId)
-            ->where('payment_status', 'paid')
-            ->where('payment_method', '!=', 'cash')
-            ->where(function ($q) use ($startDate, $endDate) {
-                $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                  ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-            })
+        $batchKeyColSql = $hasProofCol
+            ? "CASE WHEN payment_proof IS NOT NULL AND payment_proof != '' THEN payment_proof ELSE CONCAT('single_', id) END"
+            : "CONCAT('single_', id)";
+        $totalPaymentBatchesCount = (clone $basePaymentsQuery)
             ->distinct()
-            ->count(\Illuminate\Support\Facades\DB::raw("CASE WHEN payment_proof IS NOT NULL AND payment_proof != '' THEN payment_proof ELSE CONCAT('single_', id) END"));
+            ->count(\Illuminate\Support\Facades\DB::raw($batchKeyColSql));
 
-        $paymentsWithProofCount = $hasProofCol ? Transaction::where('business_id', $businessId)
-            ->where('payment_status', 'paid')
-            ->where('payment_method', '!=', 'cash')
-            ->where(function ($q) use ($startDate, $endDate) {
-                $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                  ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-            })
-            ->whereNotNull('payment_proof')
-            ->count() : 0;
+        $paymentsWithProofCount = $hasProofCol
+            ? (clone $basePaymentsQuery)->whereNotNull('payment_proof')->where('payment_proof', '!=', '')->count()
+            : 0;
+
+        $redPaymentsQuery = (clone $basePaymentsQuery);
+        $this->applyTransactionLaneFilter($redPaymentsQuery, 'red', $hasProofCol, $hasEditLogsTable);
+        $redLanePaymentsCount = (clone $redPaymentsQuery)
+            ->distinct()
+            ->count(\Illuminate\Support\Facades\DB::raw($batchKeyColSql));
+        $redLanePaymentsUnverified = $hasProofVerifiedColTx
+            ? (clone $redPaymentsQuery)->whereNull('proof_verified_at')->distinct()->count(\Illuminate\Support\Facades\DB::raw($batchKeyColSql))
+            : $redLanePaymentsCount;
+        $greenLanePaymentsCount = max(0, $totalPaymentBatchesCount - $redLanePaymentsCount);
+
+        $totalRedLaneCount = $redLaneExpensesCount + $redLanePaymentsCount;
+        $totalRedLaneUnverified = $redLaneExpensesUnverified + $redLanePaymentsUnverified;
+        $totalGreenLaneCount = $greenLaneExpensesCount + $greenLanePaymentsCount;
+        $redLaneExpenseThreshold = self::RED_LANE_EXPENSE_THRESHOLD;
 
         $unverifiedTotal = 0;
-        if (Schema::hasColumn('cash_flow', 'proof_verified_at')) {
-            $unverifiedTotal += CashFlow::where('business_id', $businessId)
-                ->where('type', 'expense')
-                ->whereBetween('date', [$startDate, $endDate])
+        if ($hasProofVerifiedColCf) {
+            $unverifiedTotal += (clone $baseExpensesQuery)
                 ->whereNotNull('receipt_image')
+                ->where('receipt_image', '!=', '')
                 ->whereNull('proof_verified_at')
                 ->count();
         }
-        if (Schema::hasColumn('transactions', 'proof_verified_at')) {
-            $unverifiedTotal += Transaction::where('business_id', $businessId)
-                ->where('payment_status', 'paid')
-                ->where('payment_method', '!=', 'cash')
-                ->where(function ($q) use ($startDate, $endDate) {
-                    $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-                      ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
-                })
+        if ($hasProofVerifiedColTx) {
+            $unverifiedTotal += (clone $basePaymentsQuery)
                 ->whereNotNull('payment_proof')
+                ->where('payment_proof', '!=', '')
                 ->whereNull('proof_verified_at')
                 ->distinct()
-                ->count(\Illuminate\Support\Facades\DB::raw("CASE WHEN payment_proof IS NOT NULL AND payment_proof != '' THEN payment_proof ELSE CONCAT('single_', id) END"));
+                ->count(\Illuminate\Support\Facades\DB::raw($batchKeyColSql));
         }
 
         return view('admin.proof_audit.index', compact(
@@ -264,6 +318,7 @@ class ProofAuditController extends Controller
             'endDate',
             'quickDate',
             'activeTab',
+            'lane',
             'totalExpensesAmount',
             'totalExpensesCount',
             'expensesWithProofCount',
@@ -271,8 +326,102 @@ class ProofAuditController extends Controller
             'totalPaymentsCount',
             'totalPaymentBatchesCount',
             'paymentsWithProofCount',
-            'unverifiedTotal'
+            'unverifiedTotal',
+            'redLaneExpensesCount',
+            'greenLaneExpensesCount',
+            'redLaneExpensesUnverified',
+            'redLanePaymentsCount',
+            'greenLanePaymentsCount',
+            'redLanePaymentsUnverified',
+            'totalRedLaneCount',
+            'totalRedLaneUnverified',
+            'totalGreenLaneCount',
+            'redLaneExpenseThreshold'
         ));
+    }
+
+    /**
+     * Query dasar transaksi pelunasan non-tunai dalam rentang tanggal audit.
+     */
+    private function baseNonCashPaymentsQuery(int $businessId, string $startDate, string $endDate)
+    {
+        return Transaction::where('business_id', $businessId)
+            ->where('payment_status', 'paid')
+            ->where('status', '!=', 'cancelled')
+            ->where('payment_method', '!=', 'cash')
+            ->where(function ($q) use ($startDate, $endDate) {
+                $q->whereBetween('transaction_date', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
+                  ->orWhereBetween('updated_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
+            });
+    }
+
+    /**
+     * Filter Jalur Merah vs Jalur Hijau untuk Pengeluaran Kasir.
+     */
+    private function applyExpenseLaneFilter($query, string $lane, bool $hasReceiptCol): void
+    {
+        if ($lane === 'red') {
+            $query->where(function ($q) use ($hasReceiptCol) {
+                $q->where('amount', '>=', self::RED_LANE_EXPENSE_THRESHOLD);
+                if ($hasReceiptCol) {
+                    $q->orWhereNull('receipt_image')->orWhere('receipt_image', '');
+                }
+            });
+        } elseif ($lane === 'green') {
+            $query->where('amount', '<', self::RED_LANE_EXPENSE_THRESHOLD);
+            if ($hasReceiptCol) {
+                $query->whereNotNull('receipt_image')->where('receipt_image', '!=', '');
+            }
+        }
+    }
+
+    /**
+     * Filter Jalur Merah vs Jalur Hijau untuk Transaksi Pelunasan Non-Tunai.
+     */
+    private function applyTransactionLaneFilter($query, string $lane, bool $hasProofCol, bool $hasEditLogsTable): void
+    {
+        if ($lane === 'red') {
+            $query->where(function ($q) use ($hasProofCol, $hasEditLogsTable) {
+                if ($hasProofCol) {
+                    $q->whereNull('payment_proof')->orWhere('payment_proof', '');
+                }
+                if ($hasEditLogsTable) {
+                    $method = $hasProofCol ? 'orWhereExists' : 'whereExists';
+                    $q->{$method}(function ($sub) {
+                        $sub->select(\Illuminate\Support\Facades\DB::raw(1))
+                            ->from('transaction_edit_logs')
+                            ->whereColumn('transaction_edit_logs.transaction_id', 'transactions.id');
+                    });
+                }
+                if (!$hasProofCol && !$hasEditLogsTable) {
+                    $q->whereRaw('1 = 0');
+                }
+            });
+        } elseif ($lane === 'green') {
+            if ($hasProofCol) {
+                $query->whereNotNull('payment_proof')->where('payment_proof', '!=', '');
+            }
+            if ($hasEditLogsTable) {
+                $query->whereNotExists(function ($sub) {
+                    $sub->select(\Illuminate\Support\Facades\DB::raw(1))
+                        ->from('transaction_edit_logs')
+                        ->whereColumn('transaction_edit_logs.transaction_id', 'transactions.id');
+                });
+            }
+        }
+    }
+
+    private function transactionRedLaneSql(bool $hasProofCol, bool $hasEditLogsTable): string
+    {
+        $parts = [];
+        if ($hasProofCol) {
+            $parts[] = "payment_proof IS NULL OR payment_proof = ''";
+        }
+        if ($hasEditLogsTable) {
+            $parts[] = 'EXISTS (SELECT 1 FROM transaction_edit_logs WHERE transaction_edit_logs.transaction_id = transactions.id)';
+        }
+
+        return empty($parts) ? '0 = 1' : implode(' OR ', $parts);
     }
 
     /**
